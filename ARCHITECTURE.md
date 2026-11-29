@@ -261,7 +261,14 @@ The oracle covers 101 programs at five levels:
 | .fir | Reference parser and UI structure |
 | .ir | Reference impulse protocol and numerical tolerance |
 
+The oracle also covers the 272 programs under `lib/faust/examples`.
+Each has the reference's verdict (`.accepted` or `.rejected`) and, when its generated C++ builds with the Faust architecture headers alone, an `.ir`.
+Their harness, `test/conformance/examples_arch.cpp`, is the impulse protocol without the MIDI messages that the reference harness sends to every MIDI-mapped control.
+Tests require the same verdict from FaustLens and the same response within the impulse tolerance.
+The remaining accepted examples call foreign C functions, so only their verdict is compared.
+
 Regeneration uses the pinned reference compiler, explicit corpus search paths, and double precision.
+The reference C++ is built at `-O3` without multiply-add contraction, which FaustLens does not perform.
 Precision bits follow the reference's unchecked float-to-int casts as ARM64 evaluates them.
 Tests require every corpus program to compile and compare numerical results independently.
 Focused probes cover conversion, remainder, shifts, composition, routing, and index clamping.

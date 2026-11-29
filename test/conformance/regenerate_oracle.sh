@@ -8,7 +8,9 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 faust=$root/lib/faust/build/bin/faust
 impulse=$root/lib/faust/tests/impulse-tests
 out=${FAUSTLENS_ORACLE_DIR:-$root/build/oracle}
-levels=${1:-structural}   # structural | ir | all | compare
+levels=${1:-structural}   # structural | ir | examples | all | compare
+# FaustLens does not fuse a multiply and an add, so the reference C++ is built without that contraction.
+cxxflags="-O3 -ffp-contract=off -I$root/lib/faust/architecture -Iarchs -pthread -std=c++11"
 
 if [[ ! -x $faust ]]; then
     cat >&2 <<EOF
@@ -55,12 +57,38 @@ impulse_responses() {
         name=$(basename "$dsp" .dsp)
         "$faust" -double -I dsp -i -a archs/impulsearch.cpp "$dsp" -o "$out/cpp/$name.cpp" \
             2>>"$out/errors.log" || { printf x; continue; }
-        c++ -O3 -I"$root/lib/faust/architecture" -Iarchs -pthread -std=c++11 \
-            "$out/cpp/$name.cpp" -o "$out/cpp/$name" 2>>"$out/errors.log" || { printf x; continue; }
+        c++ $cxxflags "$out/cpp/$name.cpp" -o "$out/cpp/$name" 2>>"$out/errors.log" || { printf x; continue; }
         "$out/cpp/$name" -n 60000 > "$out/ir/$name.ir" 2>>"$out/errors.log" || printf x
         printf .
     done
     echo
+}
+
+# Record the reference's verdict on one upstream example as NAME.accepted or NAME.rejected.
+# NAME.ir is its response under examples_arch.cpp when the generated C++ builds with the Faust architecture headers alone.
+example() {
+    local dsp=$1 name
+    name=${dsp#"$examples"/}
+    name=${name%.dsp}
+    name=${name//\//__}
+    rm -f "$out/examples/$name".*
+    if ! "$faust" -double -I "$libraries" -I "$libraries/old" -I "$libraries/dx7" -i -a "$root/test/conformance/examples_arch.cpp" "$dsp" \
+            -o "$out/examples/cpp/$name.cpp" 2> "$out/examples/$name.rejected"; then
+        return 0
+    fi
+    rm -f "$out/examples/$name.rejected"
+    : > "$out/examples/$name.accepted"
+    c++ $cxxflags "$out/examples/cpp/$name.cpp" -o "$out/examples/cpp/$name" 2>/dev/null || return 0
+    "$out/examples/cpp/$name" > "$out/examples/$name.ir" 2>/dev/null || rm -f "$out/examples/$name.ir"
+}
+
+# Read the pinned libraries. The reference installs old/ and dx7/ beside the others, and -I gives the same lookup.
+example_responses() {
+    export faust root out cxxflags
+    export examples=$root/lib/faust/examples libraries=$root/lib/faust/libraries
+    export -f example
+    mkdir -p "$out/examples/cpp"
+    find "$examples" -name '*.dsp' -print0 | xargs -0 -n 1 -P "$(getconf _NPROCESSORS_ONLN)" bash -c 'example "$1"' _
 }
 
 tools() {
@@ -117,9 +145,10 @@ normalize() {
 case $levels in
     structural) tools; structural ;;
     ir)         tools; impulse_responses ;;
-    all)        tools; structural; impulse_responses ;;
+    examples)   example_responses ;;
+    all)        tools; structural; impulse_responses; example_responses ;;
     compare)    echo "against the shipped set:"; compare; exit 0 ;;
-    *) echo "usage: $0 [structural|ir|all|compare]" >&2; exit 2 ;;
+    *) echo "usage: $0 [structural|ir|examples|all|compare]" >&2; exit 2 ;;
 esac
 
 echo "regenerated:"
@@ -129,5 +158,10 @@ for ext in box sig type fir; do
         "$(find reference -maxdepth 1 -name "*.$ext" | wc -l | tr -d ' ')"
 done
 [[ -d $out/ir ]] && printf '  %-6s %3d\n' ".ir" "$(find "$out/ir" -name '*.ir' | wc -l | tr -d ' ')"
+if [[ -d $out/examples ]]; then
+    for ext in accepted rejected ir; do
+        printf '  examples %-9s %3d\n' ".$ext" "$(find "$out/examples" -maxdepth 1 -name "*.$ext" | wc -l | tr -d ' ')"
+    done
+fi
 [[ -s $out/errors.log ]] && echo "  (diagnostics in $out/errors.log)"
 exit 0
