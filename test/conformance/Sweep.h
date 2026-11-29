@@ -45,7 +45,7 @@ struct Program : ProgramState, Graph {
 template<class File, class Body>
 void ForEachDump(const char *suffix, std::expected<File, std::string> (*parse)(std::string_view), Body body, bool normalized = true) {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         const auto dump = OracleDir() / (path.stem().string() + suffix);
         INFO(dump.string());

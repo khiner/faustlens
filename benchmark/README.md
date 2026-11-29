@@ -39,7 +39,7 @@ LLVM 21 builds the pinned source without patches.
 
 ## Impulse corpus comparison
 
-`corpus.py` compares FaustLens with LLVM scalar across all 94 programs in the pinned [Faust impulse corpus](../lib/faust/tests/impulse-tests/dsp).
+`corpus.py` compares FaustLens with LLVM scalar across all 101 programs in the pinned [Faust impulse corpus](../lib/faust/tests/impulse-tests/dsp).
 After configuring the build above:
 
 ```sh

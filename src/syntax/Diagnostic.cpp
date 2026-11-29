@@ -11,6 +11,7 @@ constexpr std::array<std::string_view, size_t(Code::Count_)> Names = {
     "syn/unexpected-token",
     "syn/unterminated-comment",
     "syn/unterminated-string",
+    "syn/invalid-string",
     "syn/unterminated-mdoc",
     "syn/empty-case",
     "syn/bad-listing-attribute",
@@ -32,9 +33,12 @@ constexpr std::array<std::string_view, size_t(Code::Count_)> Names = {
     "eval/bad-modulation-circuit",
     "eval/no-modulation-target",
     "eval/invalid-pattern",
+    "eval/invalid-route",
     "prop/unsupported",
     "prop/duplicate-path",
     "prop/duplicate-bargraph-path",
+    "prop/division-by-zero",
+    "prop/no-output",
     "info/precision-filtered",
 };
 

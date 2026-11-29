@@ -1,4 +1,4 @@
-// Compare signal graph structure and leaves across independent node numbering.
+// Compare signal graph structure and leaves across independent node numbering and group member order.
 #pragma once
 
 #include "conformance/SigParse.h"

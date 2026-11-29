@@ -159,6 +159,22 @@ TEST_CASE("listing mode tiles its own whitespace") {
     CHECK(PrintTerm(t, r.Root) == "<mdoc><listing/></mdoc>");
 }
 
+TEST_CASE("characters between listing attributes are skipped") {
+    for (const std::string_view src : {
+             "<mdoc><listing junk mdoctags=\"true\" /></mdoc>",
+             "<mdoc><listing mdoctagsx=\"truex\"/></mdoc>",
+             "<mdoc><listing /* c */ mdoctags=\"true\" /></mdoc>",
+             "<mdoc><listing // />\n</mdoc>",
+         }) {
+        CAPTURE(src);
+        Terms t;
+        CHECK(Parse(t, src).Diags.empty());
+        CheckTiling(src);
+    }
+    Terms t;
+    CHECK(!Parse(t, "<mdoc><listing mdo ctags=\"true\" /></mdoc>").Diags.empty());
+}
+
 TEST_CASE("an unknown listing attribute is diagnosed, not consumed silently") {
     Terms t;
     const ParseResult r = Parse(t, "<mdoc><listing colour=\"true\" /></mdoc>");

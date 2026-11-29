@@ -50,10 +50,14 @@ struct Comparer {
     const Signals &S;
     const SigFile &F;
     std::map<Key, bool> Memo;
-    // Enclosing Wn bindings to graph group ids.
-    std::map<int64_t, SigId> Rec;
     // Map Wn to letrec for references emitted before the group declaration.
     std::map<int64_t, const SigTerm *> Binder;
+    // Each compiler orders a group's members by its own creation order,
+    // so a group pair matches up to one consistent pairing of their members.
+    struct Pairing {
+        std::map<uint32_t, uint32_t> Ours, Theirs;
+    };
+    std::map<Key, Pairing> Members;
     std::vector<std::string> Path;
 
     Comparer(const Signals &sigs, const SigFile &file) : S(sigs), F(file) {
@@ -116,6 +120,35 @@ struct Comparer {
         return true;
     }
 
+    // Pair the projected members, then compare their definitions.
+    // A pair that is already recorded ends the recursion through its own group.
+    bool Projection(SigId a, const SigTerm &t) {
+        const SigId group = S.Child(a, 0);
+        const SigTerm *theirs = &Resolve(t.Args[0]);
+        if (theirs->Kind == SigTerm::Kind::RecVar) {
+            const auto b = Binder.find(theirs->I);
+            if (b == Binder.end()) return No(a, t, "a recursive variable with no letrec");
+            theirs = b->second;
+        }
+        if (theirs->Kind != SigTerm::Kind::Op || theirs->Text != "letrec" || theirs->Args.size() != 2)
+            return No(a, t, "a projection of something other than a group");
+        const SigTerm &defs = theirs->Args[1];
+        if (S.KindOf(group) != SigKind::Rec || S.Get(group).ChildCount != defs.Args.size()) return No(a, t, "recursive group size");
+        const uint32_t i = S.Get(a).Payload, j = uint32_t(std::stoul(t.Text.substr(4)));
+        if (j >= defs.Args.size()) return No(a, t, "projection index");
+
+        Pairing &pairing = Members[{group, theirs}];
+        const auto ours = pairing.Ours.find(i), other = pairing.Theirs.find(j);
+        if (ours != pairing.Ours.end() || other != pairing.Theirs.end()) {
+            if (ours != pairing.Ours.end() && ours->second == j) return true;
+            return No(a, t, "group member pairing");
+        }
+        pairing.Ours[i] = j;
+        pairing.Theirs[j] = i;
+        Step const step(*this, std::format("proj{}.0/letrec.{}", i, i));
+        return Equal(S.Child(group, i), defs.Args[j]);
+    }
+
     bool Compare(SigId a, const SigTerm &t) {
         const SigNode &n = S.Get(a);
         const SigKind k = S.KindOf(a);
@@ -138,13 +171,7 @@ struct Comparer {
             case SigTerm::Kind::Name:
                 if ((k == SigKind::FConst || k == SigKind::FVar) && S.Str(n.Payload) == t.Text) return true;
                 return No(a, t, "foreign name");
-            case SigTerm::Kind::RecVar: {
-                if (const auto it = Rec.find(t.I); it != Rec.end() && it->second == a) return true;
-                // Compare external recursion references through letrec to terminate cycles.
-                const auto b = Binder.find(t.I);
-                if (b == Binder.end()) return No(a, t, "a recursive variable with no letrec");
-                return Equal(a, *b->second);
-            }
+            case SigTerm::Kind::RecVar: return No(a, t, "a recursive variable outside a projection");
             case SigTerm::Kind::String: return No(a, t, "a label outside a widget");
             case SigTerm::Kind::List: return No(a, t, "a list where a signal was expected");
             case SigTerm::Kind::Id:
@@ -161,17 +188,8 @@ struct Comparer {
             return No(a, t, "one-sample delay");
         }
 
-        if (t.Text == "letrec") {
-            if (k != SigKind::Rec) return No(a, t, "recursive group");
-            const int64_t var = t.Args[0].I;
-            const auto prev = Rec.find(var);
-            const SigId saved = prev == Rec.end() ? NoSig : prev->second;
-            Rec[var] = a;
-            const bool ok = Children(a, t.Args[1], 0, 0);
-            if (saved == NoSig) Rec.erase(var);
-            else Rec[var] = saved;
-            return ok;
-        }
+        if (t.Text == "letrec") return No(a, t, "a recursive group outside a projection");
+        if (k == SigKind::Proj && t.Text.starts_with("proj") && t.Args.size() == 1) return Projection(a, t);
 
         if (OpName(S, a) != t.Text) return No(a, t, "operation");
 

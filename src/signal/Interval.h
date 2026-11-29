@@ -16,7 +16,8 @@ struct Interval {
 
     Interval() = default;
     Interval(double a, double b, int lsb = DefaultLsb);
-    explicit Interval(double v) : Interval(v, v) {}
+    // A point at the resolution that represents it exactly.
+    explicit Interval(double v);
 
     static Interval Empty() { return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()}; }
 
@@ -62,7 +63,8 @@ Interval And(const Interval &, const Interval &);
 Interval Or(const Interval &, const Interval &);
 Interval Xor(const Interval &, const Interval &);
 Interval Lsh(const Interval &, const Interval &);
-Interval Rsh(const Interval &, const Interval &);
+Interval ARsh(const Interval &, const Interval &);
+Interval LRsh(const Interval &, const Interval &);
 
 Interval Abs(const Interval &);
 Interval Min(const Interval &, const Interval &);
@@ -89,8 +91,7 @@ Interval Tanh(const Interval &);
 Interval Asinh(const Interval &);
 Interval Acosh(const Interval &);
 Interval Atanh(const Interval &);
-// Return the default interval, matching the reference stub.
-Interval Remainder(const Interval &);
+Interval Remainder(const Interval &, const Interval &);
 
 } // namespace ivl
 } // namespace faustlens

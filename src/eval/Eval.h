@@ -4,6 +4,7 @@
 #include "box/Box.h"
 #include "eval/Env.h"
 #include "eval/Fold.h"
+#include "signal/Propagate.h"
 #include "syntax/Diagnostic.h"
 #include "syntax/Term.h"
 
@@ -99,6 +100,19 @@ struct Evaluator {
     EnvId Target(EnvId env, std::string_view spec) const;
     BoxId Modulate(ValueId modulator, ValueId body, EnvId, ValueId subject);
     BoxId Implant(BoxId box, std::span<const std::string> path, BoxId slot, int32_t ins, BoxId circuit, bool &matched);
+
+    // Constants are read from signals, as in the reference: a box with no inputs is propagated in ConstSigs.
+    // Numeric returns the Int or Real box that a box's single output simplifies to,
+    // Error when the signal divides by a constant zero, and NoBox otherwise.
+    BoxId Numeric(BoxId, ValueId subject);
+    // Return the outputs of a box when propagation alone makes every one a number.
+    std::optional<std::vector<Num>> Literals(BoxId);
+    std::vector<SigId> ConstantSignals(BoxId, ValueId subject, bool &divides_by_zero);
+    // Sum normalization in constant simplification, which the reference's FAUST_SIG_NO_NORM turns off.
+    bool AddNormalForm = true;
+    Signals ConstSigs;
+    Propagator ConstProp{Boxes, Terms, ConstSigs};
+    std::unordered_map<BoxId, BoxId> NumericMemo;
 
     std::optional<Num> EvalNumber(ValueId, EnvId, ValueId subject);
     int32_t Eval2Int(ValueId, EnvId, ValueId subject, bool &ok);

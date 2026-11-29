@@ -131,6 +131,8 @@ struct Signals : Arena<Signals, SigKind, SigId> {
     mutable std::vector<uint64_t> Content, Shape;
     mutable std::vector<uint8_t> HasContent, HasShape;
     StringPool Strings;
+    // Division, remainder, fmod and remainder-function nodes built with a constant zero divisor.
+    std::vector<SigId> DivisionsByZero;
 
     Signals();
 
@@ -151,7 +153,7 @@ struct Signals : Arena<Signals, SigKind, SigId> {
     uint32_t AddWaveform(std::vector<double>);
     const std::vector<double> &WaveformAt(uint32_t i) const { return Waveforms[i]; }
 
-    // 0 literal, 1 `fconstant`, 2 control-rate reader, 3 anything reaching a sample.
+    // 0 literal, 1 `fconstant`, 2 control-rate reader, 3 anything reaching a sample, 4 anything reading recursive state.
     int Order(SigId) const;
 
     // Label paths are interned during propagation.

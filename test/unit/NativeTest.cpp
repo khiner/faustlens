@@ -1,6 +1,6 @@
-#include "runtime/Float.h"
 #include "conformance/Sweep.h"
 #include "runtime/Executors.h"
+#include "runtime/Float.h"
 
 #include <bit>
 #include <cfenv>
@@ -670,7 +670,7 @@ TEST_CASE("native sample loops preserve block boundaries and restored state") {
     for (const char *source :
          {"process(x)=select2(1',x,x+2);", "process(x)=select3(2',x,x+1,x+2);", "process(x)=select2(1'-1,x,x+2);", "process(x)=select2(1',x,sin(x));",
           "process(x)=(waveform{0.1,0.2,0.3,0.4},int(select2(1',x,sin(x)))&3:rdtable);", "process(x)=control(select2(1',x,x+1),int(x)>0);",
-          "process(x)=rwtable(16,0,int(x)&15,1,0);", "process=2147483647'+1,(-2147483648)'/(-1)',(-2147483648)'%(-1)',1'/0',1'%0';",
+          "process(x)=rwtable(16,0,int(x)&15,1,0);", "process=2147483647'+1,(-2147483648)'/(-1)',(-2147483648)'%(-1)',1'/(1-1'),1'%(1-1');",
           "process(x)=int(x)&15,float(15),int(x)/15;", "process(x)=rdtable(4,pow(float(+(1)~_),3),int(x)&3);", "process(x)=par(i,32, x+float(i+1):mem);",
           "process(x)=par(i,32, sin(x+float(i+1)):mem);", "process(x)=x*float(int(hslider(\"k\",3,0,15,1))&15);",
           "import(\"stdfaust.lib\"); process=os.osc(440);"}) {

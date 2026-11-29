@@ -1,10 +1,6 @@
 #pragma once
 
-#include "box/Box.h"
-
-#include <optional>
-#include <span>
-#include <vector>
+#include <cstdint>
 
 namespace faustlens {
 
@@ -21,15 +17,5 @@ struct Num {
     static Num Int(int32_t v) { return {true, v, 0}; }
     static Num Real(double v) { return {false, 0, v}; }
 };
-
-inline BoxId MakeNum(Boxes &b, const Num &v) { return v.IsInt ? b.MakeInt(v.I) : b.MakeReal(v.D); }
-
-// Return empty for primitives requiring state.
-std::optional<Num> ApplyPrim(Prim, std::span<const Num> args);
-
-// Evaluate a constant box with inputs, or return empty.
-std::optional<std::vector<Num>> FoldOutputs(const Boxes &, BoxId, std::span<const Num> inputs);
-
-std::optional<Num> FoldConstant(const Boxes &, BoxId);
 
 } // namespace faustlens

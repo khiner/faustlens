@@ -1,6 +1,6 @@
 [submodule "lib/faust"]
 	path = lib/faust
-	url = git@github.com:grame-cncm/faust.git
+	url = git@github.com:khiner/faust.git
 [submodule "lib/doctest"]
 	path = lib/doctest
 	url = https://github.com/doctest/doctest.git

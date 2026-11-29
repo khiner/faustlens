@@ -88,7 +88,8 @@ struct Lexer {
         if (c == '/' && At(I + 1) == '*') {
             const auto close = Src.find("*/", I + 2);
             if (close == std::string_view::npos) {
-                Diag(Code::SynUnterminatedComment, I, uint32_t(Src.size()));
+                // The reference ends the comment at the end of the file without an error.
+                Diags.push_back({.Severity = Severity::Warning, .Code = Code::SynUnterminatedComment, .Begin = I, .End = uint32_t(Src.size())});
                 Push(Tok::BlockComment, uint32_t(Src.size()));
             } else {
                 Push(Tok::BlockComment, uint32_t(close + 2));
@@ -101,6 +102,10 @@ struct Lexer {
                 Diag(Code::SynUnterminatedString, I, I + 1);
                 PushMerged(Tok::Unknown, I + 1);
             } else {
+                // Strings are copied verbatim into generated code, so a backslash or comment terminator is rejected.
+                const std::string_view body = Src.substr(I, close - I);
+                if (body.find('\\') != std::string_view::npos || body.find("*/") != std::string_view::npos)
+                    Diag(Code::SynInvalidString, I, uint32_t(close + 1));
                 Push(Tok::String, uint32_t(close + 1));
             }
             return;
@@ -257,7 +262,7 @@ struct Lexer {
             {"\"", Tok::LstQ},
         };
         if (TryTable(Attrs)) return;
-        PushMerged(Tok::Unknown, I + 1);
+        PushMerged(Tok::LstSkipped, I + 1);
     }
 };
 

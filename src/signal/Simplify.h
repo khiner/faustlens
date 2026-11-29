@@ -5,12 +5,16 @@
 
 #include <initializer_list>
 #include <span>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
 
 // Return the rewritten node id.
 SigId SimpBinOp(Signals &, BinOpCode, SigId, SigId);
+// Fold constants and apply only the rules valid for every binary operator.
+SigId FoldBinOp(Signals &, BinOpCode, SigId, SigId);
 SigId SimpIntCast(Signals &, SigId);
 SigId SimpFloatCast(Signals &, SigId);
 SigId SimpSelect2(Signals &, SigId sel, SigId a, SigId b);
@@ -33,10 +37,22 @@ inline bool IsZeroNum(const Signals &s, SigId id) { return IsNum(s, id) && NumOf
 inline bool IsOneNum(const Signals &s, SigId id) { return IsNum(s, id) && NumOf(s, id) == 1; }
 inline bool IsMinusOne(const Signals &s, SigId id) { return IsNum(s, id) && NumOf(s, id) == -1; }
 
+// Name of the operator of a node in Signals::DivisionsByZero.
+std::string_view DivisionName(const Signals &, SigId);
+
+// Simplify one signal as the reference does when it evaluates a constant: no promotion, and lowest and highest become their interval bounds.
+SigId SimplifyConstant(Signals &, SigId, bool add_normal_form);
+
 // Apply optional additive normalization to unchanged binary nodes; always normalize pow.
 std::vector<SigId> Simplify(Signals &, std::span<const SigId> roots, bool add_normal_form);
 
-// Promote, simplify, promote, then clamp table accesses.
+// Normalize recursive groups, promote, simplify, promote, then clamp table accesses.
 std::vector<SigId> Normalize(Signals &, std::span<const SigId> roots, bool add_normal_form);
+
+// Replace each value whose interval is a single point by that constant, unless its subtree contains an attach or a bargraph.
+// Run on a normalized graph before lowering. A control with one possible value is removed from the graph.
+// Nodes without a single-valued descendant have unchanged ids. memo maps each rebuilt node to its replacement,
+// so later calls over the same arena rebuild shared nodes identically.
+std::vector<SigId> PropagateConstants(Signals &, std::span<const SigId> roots, std::unordered_map<SigId, SigId> &memo);
 
 } // namespace faustlens

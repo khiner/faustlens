@@ -23,10 +23,13 @@ std::vector<CorpusFile> Collect(const fs::path &root, std::string_view extension
     return out;
 }
 
-// Exclude unsupported multirate syntax and error24.dsp, whose process body is a bare colon.
+// Exclude unsupported multirate syntax, error24.dsp, whose process body is a bare colon,
+// and the two strings the reference lexer rejects.
 const std::set<std::string> &PinnedRejections() {
     static const std::set<std::string> Set = {
         "tests/error-tests/error24.dsp",
+        "tests/error-tests/error28-string-comment.dsp",
+        "tests/error-tests/error29-string-backslash.dsp",
         "tests/multirate-error-tests/multirate_2.dsp",
         "tests/multirate-error-tests/multirate_3.dsp",
         "tests/multirate-error-tests/multirate_6.dsp",

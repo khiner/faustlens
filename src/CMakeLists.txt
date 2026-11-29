@@ -47,9 +47,18 @@ target_include_directories(faustlens_files PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faustlens_files PUBLIC faustlens_syntax)
 add_dependencies(faustlens_files faustlens_notices)
 
+# The evaluator reads constants from propagated and simplified signals, so signal analysis is in this library.
 add_library(faustlens_eval
     box/Box.cpp
     box/Label.cpp
+    signal/Signal.cpp
+    signal/Simplify.cpp
+    signal/Promote.cpp
+    signal/Interval.cpp
+    signal/Type.cpp
+    signal/NormalForm.cpp
+    signal/Propagate.cpp
+    signal/RecGroups.cpp
     eval/Env.cpp
     eval/Fold.cpp
     eval/Eval.cpp
@@ -59,14 +68,7 @@ target_include_directories(faustlens_eval PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faustlens_eval PUBLIC faustlens_syntax faustlens_files)
 
 add_library(faustlens_signal
-    signal/Signal.cpp
     signal/Differentiate.cpp
-    signal/Simplify.cpp
-    signal/Promote.cpp
-    signal/Interval.cpp
-    signal/Type.cpp
-    signal/NormalForm.cpp
-    signal/Propagate.cpp
     signal/Ui.cpp
     signal/Schedule.cpp
     signal/Plan.cpp

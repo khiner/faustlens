@@ -16,7 +16,7 @@ constexpr Variability Join(Variability a, Variability b) { return Variability(ui
 // Infer per-node variability to a fixed point across recursive groups.
 std::vector<Variability> InferVariability(const Signals &);
 
-// Start recursive bounds at [0, 0] and widen each changing side to infinity.
+// Solve recursive bounds as affine functions of time over a 2^31-sample horizon.
 std::vector<Interval> InferIntervals(const Signals &);
 
 } // namespace faustlens

@@ -5,6 +5,8 @@
 #include "signal/Type.h"
 
 #include <span>
+#include <unordered_map>
+#include <vector>
 
 namespace faustlens {
 namespace {
@@ -208,12 +210,81 @@ struct Promoter {
     SigId ToInt(SigId old, SigId promoted) { return NatOf(old) == Nature::Int ? promoted : SimpIntCast(S, promoted); }
 };
 
-SigId Clamp(Signals &s, SigId i, SigId size_sig, const Interval &idx) {
+// An integer index computed from a float is clamped even when its interval is in range.
+// Compiled float arithmetic can round past a proven bound, and the conversion turns one ulp into a whole unit.
+// Comparisons are exact, a control is a stored value, and delays, selections and table reads have the range of their operand.
+struct FloatFed {
+    const Signals &S;
+    const std::vector<Nature> &Nat;
+    std::unordered_map<SigId, bool> Memo;
+
+    bool IsReal(SigId id) const { return S.KindOf(id) != SigKind::Rec && Nat[id] == Nature::Real; }
+
+    bool operator()(SigId index) {
+        if (const auto known = Memo.find(index); known != Memo.end()) return known->second;
+        if (IsReal(index)) return Memo[index] = true;
+        std::vector<SigId> seen, todo{index};
+        std::unordered_map<SigId, bool> visited;
+        while (!todo.empty()) {
+            const SigId t = todo.back();
+            todo.pop_back();
+            if (!visited.emplace(t, true).second) continue;
+            seen.push_back(t);
+            if (IsReal(t)) continue;
+            if (const auto m = Memo.find(t); m != Memo.end()) {
+                if (m->second) return Memo[index] = true;
+                continue;
+            }
+            const auto kids = S.Children(t);
+            const auto walk = [&](std::span<const SigId> operands) {
+                for (const SigId u : operands) {
+                    if (IsReal(u)) return true;
+                    todo.push_back(u);
+                }
+                return false;
+            };
+            switch (S.KindOf(t)) {
+                case SigKind::BinOp:
+                    if (IsComparison(BinOpCode(S.Get(t).Form))) continue;
+                    break;
+                case SigKind::Delay:
+                case SigKind::RDTbl: todo.push_back(kids[0]); continue;
+                case SigKind::Select2:
+                case SigKind::Select3: todo.insert(todo.end(), kids.begin() + 1, kids.end()); continue;
+                case SigKind::IntCast:
+                    if (const SigKind k = S.KindOf(kids[0]); k >= SigKind::Button && k <= SigKind::NumEntry) continue;
+                    break;
+                case SigKind::Button:
+                case SigKind::Checkbox:
+                case SigKind::VSlider:
+                case SigKind::HSlider:
+                case SigKind::NumEntry: continue;
+                case SigKind::VBargraph:
+                case SigKind::HBargraph:
+                    if (walk(kids.subspan(2, 1))) return Memo[index] = true;
+                    continue;
+                // A projection is followed to every definition of its group.
+                case SigKind::Proj: todo.push_back(kids[0]); continue;
+                default: break;
+            }
+            if (walk(kids)) return Memo[index] = true;
+        }
+        for (const SigId t : seen)
+            if (!IsReal(t)) Memo[t] = false;
+        return false;
+    }
+};
+
+SigId Clamp(Signals &s, SigId i, SigId size_sig, const Interval &idx, bool float_fed) {
     if (size_sig == NoSig || !s.IsInt(size_sig)) return i;
     const int32_t size = s.IntValue(size_sig);
     if (size <= 0) return i;
     // Use hi < size because modulo can infer nexttoward(size, 0) as the upper bound.
-    if (!idx.IsEmpty() && idx.Lo >= 0 && idx.Hi < size) return i;
+    if (!float_fed && !idx.IsEmpty() && idx.Lo >= 0 && idx.Hi < size) return i;
+    // Return an index already clamped for this size unchanged, so normalizing a normalized graph changes nothing.
+    const auto is = [&s](SigId x, Ext e) { return s.KindOf(x) == SigKind::Extended && Ext(s.Get(x).Form) == e; };
+    const auto is_int = [&s](SigId x, int32_t v) { return s.IsInt(x) && s.IntValue(x) == v; };
+    if (is(i, Ext::Max) && is_int(s.Child(i, 0), 0) && is(s.Child(i, 1), Ext::Min) && is_int(s.Child(s.Child(i, 1), 1), size - 1)) return i;
     const SigId lo = SimpExtended(s, Ext::Min, {i, s.MakeInt(size - 1)});
     return SimpExtended(s, Ext::Max, {s.MakeInt(0), lo});
 }
@@ -228,15 +299,21 @@ std::vector<SigId> Promote(Signals &s, std::span<const SigId> roots) {
 std::vector<SigId> ClampTables(Signals &s, std::span<const SigId> roots) {
     // Check only preexisting indices so newly inserted clamps are excluded.
     const std::vector<Interval> iv = InferIntervals(s);
-    return Rewrite(s, roots, [&s, &iv](SigId id, std::span<const SigId> k) {
+    const std::vector<Nature> nat = InferNatures(s);
+    // Natures cover the nodes that existed before the rewrite, which are the only ones the walk visits.
+    FloatFed float_fed{s, nat, {}};
+    return Rewrite(s, roots, [&s, &iv, &float_fed](SigId id, std::span<const SigId> k) {
         switch (s.KindOf(id)) {
             case SigKind::RDTbl: {
                 const SigId size = s.KindOf(k[0]) == SigKind::WRTbl ? s.Child(k[0], 0) : NoSig;
-                return s.Make(SigKind::RDTbl, {k[0], Clamp(s, k[1], size, iv[s.Child(id, 1)])});
+                const SigId index = s.Child(id, 1);
+                return s.Make(SigKind::RDTbl, {k[0], Clamp(s, k[1], size, iv[index], float_fed(index))});
             }
-            case SigKind::WRTbl:
+            case SigKind::WRTbl: {
                 if (k.size() != 4) break;
-                return s.Rebuild(id, {k[0], k[1], Clamp(s, k[2], k[0], iv[s.Child(id, 2)]), k[3]});
+                const SigId index = s.Child(id, 2);
+                return s.Rebuild(id, {k[0], k[1], Clamp(s, k[2], k[0], iv[index], float_fed(index)), k[3]});
+            }
             default: break;
         }
         return s.Rebuild(id, k);

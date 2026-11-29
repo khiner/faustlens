@@ -16,6 +16,7 @@ constexpr std::array<Row, TokenKindCount> Rows = [] {
     set(Tok::Whitespace, "Whitespace");
     set(Tok::LineComment, "LineComment");
     set(Tok::BlockComment, "BlockComment");
+    set(Tok::LstSkipped, "LstSkipped");
 
     set(Tok::BDoc, "BDoc", "<mdoc>");
     set(Tok::EDoc, "EDoc", "</mdoc>");

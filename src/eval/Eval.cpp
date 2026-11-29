@@ -1,5 +1,7 @@
 #include "eval/Eval.h"
 
+#include "signal/Simplify.h"
+
 #include <algorithm>
 #include <charconv>
 #include <format>
@@ -70,6 +72,7 @@ void MetaSet::Add(std::string key, std::string value) {
 Evaluator::Evaluator(faustlens::Terms &t, faustlens::Boxes &b, faustlens::Envs &e)
     : Terms(t), Boxes(b), Envs(e), ProcessName(Terms.InternStr("process")), LetrecBody(Terms.InternStr(" LETRECBODY")) {
     // Use a name unavailable in source syntax to avoid letrec projection collisions.
+    ConstProp.Constants = true;
 }
 
 void Evaluator::Raise(Code code, ValueId subject, std::string payload, Severity severity) {
@@ -84,6 +87,9 @@ BoxId Evaluator::Fail(Code code, ValueId subject, std::string payload) {
 void Evaluator::ClearMemo() {
     Memo.clear();
     PmMemo.clear();
+    // Propagate again after a change so that a constant zero divisor is reported again.
+    NumericMemo.clear();
+    ConstProp.Memo.clear();
     Symbolic.clear();
     SymbolicEnvs.clear();
 }
@@ -120,8 +126,50 @@ BoxId Evaluator::Compose(BoxKind kind, BoxId a, BoxId b, ValueId subject, bool f
             return re;
         }
     }
-    if (const auto v = FoldConstant(Boxes, re)) return MakeNum(Boxes, *v);
-    return re;
+    const BoxId num = Numeric(re, subject);
+    return num == NoBox ? re : num;
+}
+
+std::vector<SigId> Evaluator::ConstantSignals(BoxId b, ValueId subject, bool &divides_by_zero) {
+    const size_t divisions = ConstSigs.DivisionsByZero.size();
+    std::vector<SigId> out = ConstProp.Run(b, 0);
+    ConstProp.Diags.clear();
+    if (out.size() == 1) out[0] = SimplifyConstant(ConstSigs, out[0], AddNormalForm);
+    divides_by_zero = ConstSigs.DivisionsByZero.size() > divisions;
+    if (divides_by_zero) Raise(Code::PropDivisionByZero, subject, std::string(DivisionName(ConstSigs, ConstSigs.DivisionsByZero[divisions])));
+    return out;
+}
+
+BoxId Evaluator::Numeric(BoxId box, ValueId subject) {
+    const BoxKind kind = Boxes.KindOf(box);
+    if (kind == BoxKind::Int || kind == BoxKind::Real) return box;
+    if (kind == BoxKind::Closure && Boxes.Get(box).Form == TermClosure && Terms.KindOf(Boxes.Get(box).Payload) == Kind::Lambda) return NoBox;
+    const BoxId b = ToSymbolic(box);
+    const Arity a = Boxes.ArityOf(b);
+    if (Boxes.IsError(b) || !a.Known || a.Ins != 0 || a.Outs != 1) return NoBox;
+    if (const auto it = NumericMemo.find(b); it != NumericMemo.end()) return it->second;
+
+    bool divides_by_zero = false;
+    const SigId v = ConstantSignals(b, subject, divides_by_zero)[0];
+    BoxId r = NoBox;
+    if (divides_by_zero) r = Boxes.Error;
+    else if (ConstSigs.KindOf(v) == SigKind::Int) r = Boxes.MakeInt(ConstSigs.IntValue(v));
+    else if (ConstSigs.KindOf(v) == SigKind::Real) r = Boxes.MakeReal(ConstSigs.RealValue(v));
+    return NumericMemo[b] = r;
+}
+
+std::optional<std::vector<Num>> Evaluator::Literals(BoxId b) {
+    const Arity a = Boxes.ArityOf(b);
+    if (!a.Known || a.Ins != 0) return std::nullopt;
+    std::vector<SigId> sigs = ConstProp.Run(b, 0);
+    ConstProp.Diags.clear();
+    std::vector<Num> out;
+    for (const SigId v : sigs) {
+        if (ConstSigs.KindOf(v) == SigKind::Int) out.push_back(Num::Int(ConstSigs.IntValue(v)));
+        else if (ConstSigs.KindOf(v) == SigKind::Real) out.push_back(Num::Real(ConstSigs.RealValue(v)));
+        else return std::nullopt;
+    }
+    return out;
 }
 
 std::optional<Num> Evaluator::EvalNumber(ValueId t, EnvId env, ValueId subject) {
@@ -132,9 +180,10 @@ std::optional<Num> Evaluator::EvalNumber(ValueId t, EnvId env, ValueId subject) 
         Raise(Code::EvalArityMismatch, subject, "not a constant expression of type (0->1)");
         return std::nullopt;
     }
-    const auto v = FoldConstant(Boxes, b);
-    if (!v) Raise(Code::EvalNonConstantIterationCount, subject);
-    return v;
+    const BoxId num = Numeric(b, subject);
+    if (num == NoBox) Raise(Code::EvalNonConstantIterationCount, subject);
+    if (num == NoBox || Boxes.IsError(num)) return std::nullopt;
+    return Boxes.KindOf(num) == BoxKind::Int ? Num::Int(Boxes.IntValue(num)) : Num::Real(Boxes.RealValue(num));
 }
 
 int32_t Evaluator::Eval2Int(ValueId t, EnvId env, ValueId subject, bool &ok) {
@@ -252,11 +301,8 @@ ValueId Evaluator::LetRecToWith(ValueId t) {
     const auto par = [&](ValueId a, ValueId b) { return Terms.Make(Kind::Par, {a, b}); };
     const auto seq = [&](ValueId a, ValueId b) { return Terms.Make(Kind::Seq, {a, b}); };
 
-    if (n == 0) {
-        std::vector<ValueId> plain{kids[0]};
-        for (size_t i = rec_end; i < kids.size(); ++i) plain.push_back(kids[i]);
-        return Terms.Make(Kind::With, plain);
-    }
+    // Where-definitions are visible only inside recursive bodies, so an empty letrec is its expression.
+    if (n == 0) return kids[0];
 
     ValueId body = Terms.Child(kids[n], 0);
     for (size_t i = n; i-- > 1;) body = par(Terms.Child(kids[i], 0), body);
@@ -547,13 +593,13 @@ BoxId Evaluator::RealEval(ValueId t, EnvId env, bool pattern) {
                 entries = Boxes.Make(BoxKind::Par, {zero, zero});
             }
             if (Boxes.IsError(ins) || Boxes.IsError(outs) || Boxes.IsError(entries)) return Boxes.Error;
-            const auto a = FoldConstant(Boxes, ins);
-            const auto b = FoldConstant(Boxes, outs);
-            const auto e = Boxes.ArityOf(entries).Known && Boxes.ArityOf(entries).Ins == 0 ? FoldOutputs(Boxes, entries, {}) : std::nullopt;
-            if (!a || !b || !e || e->size() < 2 || e->size() % 2 != 0) return Boxes.Make(BoxKind::Route, {ins, outs, entries});
+            const auto a = Literals(ins), b = Literals(outs), e = Literals(entries);
+            if (!a || !b || !e || a->size() != 1 || b->size() != 1 || e->size() < 2 || e->size() % 2 != 0)
+                return Boxes.Make(BoxKind::Route, {ins, outs, entries});
+            if ((*a)[0].AsInt() < 0 || (*b)[0].AsInt() < 0) return Fail(Code::EvalInvalidRoute, t, "the number of inputs and outputs cannot be negative");
             RouteTable table;
-            table.Ins = a->AsInt();
-            table.Outs = b->AsInt();
+            table.Ins = (*a)[0].AsInt();
+            table.Outs = (*b)[0].AsInt();
             std::vector<BoxId> ints;
             for (const Num &v : *e) {
                 table.Pairs.push_back(v.AsInt());

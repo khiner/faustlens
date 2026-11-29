@@ -223,47 +223,40 @@ uint64_t Signals::ShapeHash(SigId id) const {
 int Signals::Order(SigId id) const {
     if (Orders.size() < Nodes.size()) Orders.resize(Nodes.size(), -1);
     if (Orders[id] >= 0) return Orders[id];
-    Orders[id] = 3;
+    Orders[id] = 4;
+    // A node's level is the maximum of its own and its operands' levels.
     int r;
-    const SigNode &n = Nodes[id];
-    const auto kids = Children(id);
-    const auto maxkid = [&](int floor) {
-        int m = floor;
-        for (const SigId c : kids) m = std::max(m, Order(c));
-        return m;
-    };
-    switch (SigKind(n.Kind)) {
-        case SigKind::Int:
-        case SigKind::Real: r = 0; break;
-        case SigKind::FConst: r = 1; break;
+    switch (SigKind(Nodes[id].Kind)) {
+        case SigKind::FConst:
+        case SigKind::Attach: r = 1; break;
         case SigKind::FVar:
         case SigKind::Button:
         case SigKind::Checkbox:
         case SigKind::VSlider:
         case SigKind::HSlider:
         case SigKind::NumEntry:
+        case SigKind::VBargraph:
+        case SigKind::HBargraph:
         case SigKind::SoundfileLength:
         case SigKind::SoundfileRate: r = 2; break;
-        case SigKind::VBargraph:
-        case SigKind::HBargraph: r = maxkid(2); break;
         // Table reads have sample order even at constant indices.
         case SigKind::Waveform:
         case SigKind::Input:
         case SigKind::Delay1:
         case SigKind::Delay:
         case SigKind::Prefix:
-        case SigKind::Rec:
-        case SigKind::Proj:
-        case SigKind::Select2:
         case SigKind::Gen:
         case SigKind::RDTbl:
         case SigKind::WRTbl:
+        case SigKind::FFun:
         case SigKind::SoundfileBuffer: r = 3; break;
-        // Use the first operand's order with a minimum of one for attach.
-        case SigKind::Attach: r = std::max(1, Order(Child(id, 0))); break;
-        case SigKind::FFun: r = kids.empty() ? 3 : maxkid(1); break;
-        default: r = maxkid(0); break;
+        // A projection depends on recursive state.
+        case SigKind::Rec:
+        case SigKind::Proj: r = 4; break;
+        default: r = 0; break;
     }
+    if (SigKind(Nodes[id].Kind) != SigKind::Rec && SigKind(Nodes[id].Kind) != SigKind::Proj)
+        for (const SigId c : Children(id)) r = std::max(r, Order(c));
     Orders[id] = int8_t(r);
     return r;
 }

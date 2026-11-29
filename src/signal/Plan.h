@@ -11,6 +11,7 @@
 #include <expected>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
@@ -145,10 +146,17 @@ struct Graph {
     std::vector<SigId> Outs;
     bool Ok = false;
 
-    // Lower nodes reachable from Outs.
+    // Outs after constant propagation, which Lower and Ui read.
+    const std::vector<SigId> &Lowered() const;
+    // Lower nodes reachable from Lowered.
     std::expected<Plan, std::string> Lower() const;
-    // Return widgets present after simplification.
+    // Return widgets present after simplification and constant propagation.
     UiNode Ui(std::string_view root_name) const;
+
+private:
+    mutable std::vector<SigId> LoweredFrom, LoweredOuts;
+    mutable std::unordered_map<SigId, SigId> LoweredMemo;
+    mutable bool HasLowered = false, LoweredDividesByZero = false;
 };
 
 uint64_t Hash(const Plan &);

@@ -16,6 +16,11 @@ std::expected<std::string, std::string> ReadFile(const std::filesystem::path &p)
 
 Vfs::Vfs() {
     for (const StdlibEntry &e : EmbeddedStdlib()) Embedded.emplace(e.Path, e.Text);
+    // The reference installs the old/ and dx7/ libraries beside the others, so their bare names resolve too.
+    for (const StdlibEntry &e : EmbeddedStdlib()) {
+        const std::string_view path = e.Path;
+        if (path.starts_with("old/") || path.starts_with("dx7/")) Embedded.emplace(path.substr(4), e.Text);
+    }
 }
 
 void Vfs::SetBuffer(std::string path, std::string text) { Buffers[std::move(path)] = std::move(text); }

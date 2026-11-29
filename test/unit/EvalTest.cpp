@@ -77,6 +77,13 @@ TEST_CASE("`with` sees the enclosing scope and `letrec` becomes one") {
     CHECK(Accepts("process = x letrec { 'x = x+1; };"));
     CHECK(Accepts("process = x letrec { 'x = f(x); where f(u) = u+1; };"));
     CHECK(!Accepts("process = f letrec { 'x = 1; where f = 1; };"));
+    // An empty letrec is its expression, and its where-definitions are not in scope.
+    CHECK(Shape("1 letrec { }") == "Int(1)");
+    CHECK(Shape("1 letrec { where f = 2; }") == "Int(1)");
+    CHECK(Shape("v letrec { } with { v = 1; }") == "Int(1)");
+    CHECK(Accepts("process = (x letrec { }) letrec { 'x = x * 0.5 + 1; };"));
+    CHECK(Program("process = f letrec { where f = 2; };").Raised(Code::EvalUnboundName));
+    CHECK(Program("process = v letrec { };").Raised(Code::EvalUnboundName));
 }
 
 TEST_CASE("`.` resolves in the captured environment, not the current one") {
@@ -223,4 +230,15 @@ TEST_CASE("`declare name key \"v\"` is reachability-dependent") {
     Program const file_level("declare author \"me\";\nprocess = 1;");
     REQUIRE(file_level.Ok());
     CHECK(has(file_level.S, "author"));
+}
+
+TEST_CASE("a route with a negative input or output count is an error") {
+    for (const char *src : {"process = route(-1, 2, 1, 1);", "process = route(2, -2, 1, 1);", "process = route(-1, -1);", "process = route(1 - 3, 2, 1, 1);"}) {
+        CAPTURE(src);
+        const Program p(src);
+        CHECK(p.Raised(Code::EvalInvalidRoute));
+        CHECK(!p.Ok());
+    }
+    CHECK(Accepts("process = route(0, 0);"));
+    CHECK(Accepts("process = route(2, 2, 1, 2, 2, 1);"));
 }

@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace faustlens {
 
@@ -98,6 +99,11 @@ struct Scope {
     std::unordered_map<SigId, Reg> Val;
     std::unordered_map<SigId, uint32_t> Line, Perm, Table, Widget;
     std::unordered_map<SigId, uint8_t> Rec;
+    // Nodes being emitted, groups being emitted, and producers to emit once no group is in flight.
+    std::unordered_set<SigId> Active;
+    uint32_t InFlight = 0;
+    std::vector<SigId> Deferred;
+    bool Flushing = false;
     std::unordered_map<int32_t, Reg> Ints;
     std::unordered_map<uint32_t, Reg> GuardReg;
     std::vector<int32_t> Maxd;
@@ -199,7 +205,11 @@ struct Lowering {
     Reg LoadValue(SigId, Band, uint32_t field, std::initializer_list<Reg> at);
 
     Reg Emit(SigId);
+    Reg EmitNode(SigId);
     bool EmitRec(SigId rec);
+    bool EmitMembers(SigId rec);
+    bool ReadsInFlight(SigId) const;
+    void EmitDeferred();
     uint32_t EmitTable(SigId wrtbl);
     void EmitEpilogue();
 };
@@ -492,6 +502,7 @@ uint32_t Lowering::EmitTable(SigId id) {
     Scope *outer = Sc;
     Sc = &inner;
     const Reg v = Emit(gen_roots[0]);
+    EmitDeferred();
     if (!Failed) {
         Push(Band::Init, Op::StoreField, NoReg, f, {i, v});
         EmitEpilogue();
@@ -504,6 +515,55 @@ uint32_t Lowering::EmitTable(SigId id) {
 bool Lowering::EmitRec(SigId rec) {
     if (Sc->Rec[rec] != 0) return true;
     Sc->Rec[rec] = 1;
+    ++Sc->InFlight;
+    const bool ok = EmitMembers(rec);
+    --Sc->InFlight;
+    if (ok) EmitDeferred();
+    return ok && !Failed;
+}
+
+// Return whether x reads, at the current sample, a projection of a group that is still being emitted.
+// Such a value is not available yet, while the history of x is.
+bool Lowering::ReadsInFlight(SigId x) const {
+    if (Sc->InFlight == 0) return false;
+    std::unordered_set<SigId> seen;
+    std::vector<SigId> stack{x};
+    while (!stack.empty()) {
+        const SigId t = stack.back();
+        stack.pop_back();
+        if (!seen.insert(t).second || Sc->Val.contains(t)) continue;
+        const auto kids = Sigs.Children(t);
+        switch (Sigs.KindOf(t)) {
+            case SigKind::Proj: {
+                const auto state = Sc->Rec.find(kids[0]);
+                if (state != Sc->Rec.end() && state->second == 1) return true;
+                if (state == Sc->Rec.end() || state->second == 0) stack.insert(stack.end(), Sigs.Children(kids[0]).begin(), Sigs.Children(kids[0]).end());
+                break;
+            }
+            // A history read does not depend on the current value of its producer.
+            case SigKind::Delay1: break;
+            case SigKind::Delay:
+                stack.push_back(kids[1]);
+                if (!(Iv[kids[1]].Lo >= 1)) stack.push_back(kids[0]);
+                break;
+            case SigKind::Prefix: stack.push_back(kids[0]); break;
+            case SigKind::Gen: break;
+            default: stack.insert(stack.end(), kids.begin(), kids.end()); break;
+        }
+    }
+    return false;
+}
+
+void Lowering::EmitDeferred() {
+    if (Sc->InFlight != 0 || Sc->Flushing) return;
+    Sc->Flushing = true;
+    // Use indices because emission can defer further producers.
+    for (size_t i = 0; i < Sc->Deferred.size() && !Failed; ++i) Emit(SigId(Sc->Deferred[i]));
+    Sc->Deferred.clear();
+    Sc->Flushing = false;
+}
+
+bool Lowering::EmitMembers(SigId rec) {
     const uint32_t n = Sigs.Get(rec).ChildCount;
     std::vector<SigId> projs(n, NoSig);
     for (uint32_t i = 0; i < n; ++i) {
@@ -533,7 +593,14 @@ bool Lowering::EmitRec(SigId rec) {
 Reg Lowering::Emit(SigId id) {
     if (const auto it = Sc->Val.find(id); it != Sc->Val.end()) return it->second;
     if (Failed) return NoReg;
+    Scope *const scope = Sc;
+    const bool entered = scope->Active.insert(id).second;
+    const Reg r = EmitNode(id);
+    if (entered) scope->Active.erase(id);
+    return r;
+}
 
+Reg Lowering::EmitNode(SigId id) {
     const SigNode n = Sigs.Get(id); // Copy before arena growth.
     const SigKind k = SigKind(n.Kind);
     const Band b = BandOf[id];
@@ -549,7 +616,10 @@ Reg Lowering::Emit(SigId id) {
         case SigKind::Attach: {
             const Reg r = Emit(kids[0]);
             Emit(kids[1]);
-            return Failed ? NoReg : (Sc->Val[id] = r);
+            if (Failed) return NoReg;
+            if (LineOf(id) == NoField) return Sc->Val[id] = r;
+            const Slot sl = Open(id);
+            return Sc->Val[id] = Close(id, sl, r);
         }
         case SigKind::Control: {
             Emit(kids[1]);
@@ -647,8 +717,16 @@ Reg Lowering::Emit(SigId id) {
             if (Sigs.KindOf(x) == SigKind::Proj) {
                 if (!EmitRec(Sigs.Child(x, 0))) return NoReg;
             } else if (!Sc->Line.contains(x)) {
-                Emit(x);
-                if (Failed) return NoReg;
+                // A producer that reads an in-flight group at the current sample is emitted after that group.
+                // A delay of at least one sample reads only its history, which is already stored.
+                const bool history_only = k == SigKind::Delay1 || Iv[kids[1]].Lo >= 1;
+                const bool active = Sc->Active.contains(x);
+                if (history_only && Sigs.KindOf(x) != SigKind::Prefix && (active || ReadsInFlight(x)) && LineOf(x) != NoField) {
+                    if (!active) Sc->Deferred.push_back(x);
+                } else {
+                    Emit(x);
+                    if (Failed) return NoReg;
+                }
             }
             const auto at_line = Sc->Line.find(x);
             const uint32_t xf = at_line == Sc->Line.end() ? NoField : at_line->second;
@@ -838,6 +916,8 @@ std::expected<void, std::string> Lowering::Run() {
         outs.push_back(Emit(r));
         if (Failed) return std::unexpected(std::move(Why));
     }
+    EmitDeferred();
+    if (Failed) return std::unexpected(std::move(Why));
     SetGuard(0, NoReg);
     for (size_t i = 0; i < outs.size(); ++i) Push(Band::Sample, Op::Output, NoReg, uint32_t(i), {outs[i]});
     EmitEpilogue();
@@ -849,17 +929,54 @@ std::expected<void, std::string> Lowering::Run() {
 
 } // namespace
 
+namespace {
+
+// The evaluator simplifies constants with the same sum normalization setting as the graph.
+BoxId Evaluate(Session &s, const std::string &path, bool add_normal_form) {
+    if (s.Eval.AddNormalForm != add_normal_form) {
+        s.Eval.AddNormalForm = add_normal_form;
+        s.Eval.ClearMemo();
+    }
+    return s.Process(path);
+}
+
+} // namespace
+
 Graph::Graph(Session &s, const std::string &path, Signals &sigs, bool add_normal_form, MathBindings math)
-    : Prop(s.Boxes, s.Terms, sigs, math), Box(s.Process(path)), Arity(s.Boxes.ArityOf(Box)), Ok(!s.Boxes.IsError(Box) && Arity.Known) {
-    if (Ok) Outs = Normalize(sigs, Prop.Run(Box, Arity.Ins), add_normal_form);
+    : Prop(s.Boxes, s.Terms, sigs, math), Box(Evaluate(s, path, add_normal_form)), Arity(s.Boxes.ArityOf(Box)), Ok(!s.Boxes.IsError(Box) && Arity.Known) {
+    if (!Ok) return;
+    const auto reject = [this](Code code, std::string payload) {
+        Prop.Diags.push_back({.Code = code, .Payload = std::move(payload)});
+        Ok = false;
+    };
+    if (Arity.Outs == 0) {
+        reject(Code::PropNoOutput, {});
+        return;
+    }
+    const size_t divisions = sigs.DivisionsByZero.size();
+    Outs = Normalize(sigs, Prop.Run(Box, Arity.Ins), add_normal_form);
+    if (sigs.DivisionsByZero.size() > divisions) reject(Code::PropDivisionByZero, std::string(DivisionName(sigs, sigs.DivisionsByZero[divisions])));
+}
+
+const std::vector<SigId> &Graph::Lowered() const {
+    if (!HasLowered || LoweredFrom != Outs) {
+        const size_t divisions = Prop.Sigs.DivisionsByZero.size();
+        LoweredOuts = PropagateConstants(Prop.Sigs, Outs, LoweredMemo);
+        LoweredDividesByZero = Prop.Sigs.DivisionsByZero.size() > divisions;
+        LoweredFrom = Outs;
+        HasLowered = true;
+    }
+    return LoweredOuts;
 }
 
 std::expected<Plan, std::string> Graph::Lower() const {
+    const std::vector<SigId> &roots = Lowered();
+    if (LoweredDividesByZero) return std::unexpected("a divisor is zero after constant propagation");
     const Signals &s = Prop.Sigs;
     Plan out;
     out.RequiredMath = Prop.RequiredMath;
     out.Inputs = Arity.Ins;
-    if (auto lowered = Lowering{s, Prop.Boxes, Outs, out}.Run(); !lowered) return std::unexpected(std::move(lowered).error());
+    if (auto lowered = Lowering{s, Prop.Boxes, roots, out}.Run(); !lowered) return std::unexpected(std::move(lowered).error());
     for (const Field &f : out.Fields) {
         if (f.Kind != FieldKind::Widget) continue;
         if (out.Labels.size() <= f.Label) out.Labels.resize(f.Label + 1);
@@ -868,7 +985,7 @@ std::expected<Plan, std::string> Graph::Lower() const {
     return out;
 }
 
-UiNode Graph::Ui(std::string_view root_name) const { return BuildUiTree(Prop.Ui, root_name, KeepCounts(Prop.Sigs, Outs)); }
+UiNode Graph::Ui(std::string_view root_name) const { return BuildUiTree(Prop.Ui, root_name, KeepCounts(Prop.Sigs, Lowered())); }
 
 uint64_t Hash(const Plan &p) {
     uint64_t h = Mix(0xA0761D6478BD642Full, uint64_t(p.Inputs));

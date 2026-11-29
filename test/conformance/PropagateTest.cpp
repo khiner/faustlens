@@ -7,7 +7,7 @@ using namespace faustlens::test;
 
 TEST_CASE("propagation preserves arity and completes recursive groups across the corpus") {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         Session session;

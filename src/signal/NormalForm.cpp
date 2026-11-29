@@ -37,10 +37,7 @@ bool IsPow(const Signals &s, SigId t, SigId &x, int32_t &n) {
     return true;
 }
 
-int Order(const Signals &s, SigId a) {
-    const int o = s.Order(a);
-    return o < 0 ? 0 : (o > 3 ? 3 : o);
-}
+int Order(const Signals &s, SigId a) { return s.Order(a); }
 
 // Store k*x^n*y^m with factors ordered by SigId.
 struct MTerm {
@@ -127,7 +124,7 @@ struct MTerm {
         for (int order = 0; order < 4; ++order) {
             a[order] = b[order] = NoSig;
             for (const auto &[f, q] : Factors) {
-                if (q == 0 || Order(s, f) != order) continue;
+                if (q == 0 || std::min(Order(s, f), 3) != order) continue;
                 if (q > 0) MulLeft(s, a[order], PowTerm(s, f, q));
                 else MulLeft(s, b[order], PowTerm(s, f, -q));
             }
@@ -280,8 +277,8 @@ struct ATerm {
     // Group by signal order to preserve control-rate subexpressions.
     SigId Tree() const {
         Signals &s = *Sigs;
-        SigId p[4], n[4];
-        for (int order = 0; order < 4; ++order) p[order] = n[order] = s.MakeInt(0);
+        SigId p[5], n[5];
+        for (int order = 0; order < 5; ++order) p[order] = n[order] = s.MakeInt(0);
 
         for (const auto &[sig, m] : Terms) {
             if (m.IsNegative()) {
@@ -299,6 +296,9 @@ struct ATerm {
             AddSigned(s, false, n[order], positive, sum, positive, sum);
             AddSigned(s, true, p[order], positive, sum, positive, sum);
         }
+        // Terms reading recursive state are added last, as the right operand.
+        AddSigned(s, positive, sum, false, n[4], positive, sum);
+        AddSigned(s, positive, sum, true, p[4], positive, sum);
         return positive ? sum : Mul(s, s.MakeInt(-1), sum);
     }
 };

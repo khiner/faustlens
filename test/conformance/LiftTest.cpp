@@ -34,7 +34,7 @@ TEST_CASE("lifting requires every symbolic slot to have a visible binder") {
 TEST_CASE("the Box-to-Term lift: print it, read it back, and it is the same circuit") {
     namespace fs = std::filesystem;
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         Session session;

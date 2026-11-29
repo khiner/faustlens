@@ -31,9 +31,16 @@ int main(int argc, char **argv) {
             throw std::runtime_error("Input and output paths must differ");
         Signals signals;
         Graph graph(session, input.string(), signals);
-        for (const auto &d : session.Diagnostics()) std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
-        for (const auto &d : graph.Prop.Diags) std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
-        if (!graph.Ok) return 1;
+        bool errors = !graph.Ok;
+        const auto report = [&errors](const std::vector<Diagnostic> &diags) {
+            for (const auto &d : diags) {
+                std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
+                errors = errors || d.Severity == Severity::Error;
+            }
+        };
+        report(session.Diagnostics());
+        report(graph.Prop.Diags);
+        if (errors) return 1;
         auto program = graph.Lower().and_then([&](Plan plan) { return arm64::Program::Compile(std::move(plan), graph.Ui(RootLabel(session.Metadata))); });
         if (!program) throw std::runtime_error(program.error());
         const auto bytes = (*program)->Encode();

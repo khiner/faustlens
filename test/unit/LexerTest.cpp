@@ -97,6 +97,7 @@ TEST_CASE("comments are one token and survive being unterminated") {
     const LexResult bad = Lex("/* never closed");
     CHECK(bad.Diags.size() == 1);
     CHECK(bad.Diags[0].Code == Code::SynUnterminatedComment);
+    CHECK(bad.Diags[0].Severity == Severity::Warning);
     CheckTiling("/* never closed");
 }
 
@@ -105,6 +106,29 @@ TEST_CASE("mdoc modes stack") {
     CHECK(Kinds(src) == std::vector{Tok::BDoc, Tok::DocChar, Tok::BEqn, Tok::Ident, Tok::Add, Tok::Ident, Tok::EEqn, Tok::DocChar, Tok::EDoc});
     const TokenVector tokens = Lex(src).Tokens;
     CHECK(TextOf(src, tokens[1]) == "hi");
+}
+
+TEST_CASE("strings reject a backslash and a comment terminator") {
+    const auto diags = [](std::string_view src) {
+        std::vector<Code> out;
+        for (const Diagnostic &d : Lex(src).Diags) out.push_back(d.Code);
+        return out;
+    };
+    // The token is still a String, so the enclosing statement parses.
+    for (const std::string_view src : {"\"a\\b\"", "\"\\\"", "\"a */ b\"", "\"*/\""}) {
+        CAPTURE(src);
+        CheckTiling(src);
+        CHECK(Kinds(src) == std::vector{Tok::String});
+        CHECK(diags(src) == std::vector{Code::SynInvalidString});
+    }
+    for (const std::string_view src : {"\"a /* b\"", "\"a * / b\"", "\"a/b*c\"", "\"line\nbreak\"", "\"\""}) {
+        CAPTURE(src);
+        CHECK(Kinds(src) == std::vector{Tok::String});
+        CHECK(diags(src).empty());
+    }
+    CHECK(!Accepts("declare name \"a\\b\"; process = 0;"));
+    CHECK(!Accepts("process = hslider(\"gain */\", 0, 0, 1, 0.1);"));
+    CHECK(Accepts("declare name \"a /* b\"; process = 0;"));
 }
 
 TEST_CASE("listing mode has the whitespace token flex lacks") {

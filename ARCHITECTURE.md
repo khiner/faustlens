@@ -87,6 +87,8 @@ Only the gap between retained stages changes.
 
 A mode-stacked lexer and recursive-descent parser construct values and refs in one pass.
 Expression parsing uses shared operator binding powers also used by the printer.
+As in the reference lexer, an unterminated block comment extends to the end of the file, and characters between the attributes of a `<listing>` tag are skipped.
+The unterminated comment produces a warning.
 Grouping parentheses remain in ref spans, and the printer derives required grouping from precedence, associativity, and grammar position.
 
 Recovery frames preserve enclosing synchronization tokens and match stop tokens at their entry bracket depth.
@@ -118,6 +120,8 @@ File resolution uses these layers in order:
 3. Disk search paths.
 4. Embedded standard-library sources.
 
+The embedded `old/` and `dx7/` libraries also resolve by bare name, as in an installed Faust.
+
 Failed resolution depends on the VFS revision and retries after relevant changes.
 Imported definitions merge into file environments; component and library targets resolve lazily.
 Import cycles remain uncached because their results depend on query entry order.
@@ -137,25 +141,49 @@ Consumers must reject stale source or dependency revisions before applying mater
 Evaluation performs desugaring, application, pattern matching, lexical scoping, iteration, label substitution, and metadata collection.
 Box construction validates known arities and propagates errors without duplicate enclosing diagnostics.
 Partially applied cases retain per-rule environments and match one argument at a time.
+A constant (an iteration count, a widget bound, a numeric pattern argument, a function argument) is the number that a box's signal simplifies to.
+The evaluator propagates the box in its own signal arena and simplifies it without promotion, so `0 * x + 2` and a waveform's size are constants.
+A constant zero divisor found there is an error even when the value is unused.
+A route's sizes and entries are read after propagation alone.
 
 Propagation connects Box inputs through the composition operators to construct Signal.
 Recursive groups reserve an id before constructing branches and intern the completed group afterward.
 Group hashing represents self-references with canonical binding positions.
 Projections expose current-sample outputs, and feedback reads pass through explicit delays.
 
+Normalization first rebuilds recursive groups.
+A member that only delays or copies another signal is replaced by delayed reads of that signal.
+The remaining definitions form one minimal group per strongly connected component of the projection graph.
+A definition outside any cycle becomes a plain expression, unread definitions are removed, and structurally equal groups are one node.
+Members that read each other at the current sample are ordered so each comes after the members it reads.
+
 Type analysis computes integer/real nature and constant, block, or sample variability.
 Interval analysis bounds delays and indices, controls buffer sizing and clamping, and reports unbounded delay requirements.
+Recursive bounds are affine functions of time over a 2^31-sample horizon, solved per component by Kleene iteration with widening and narrowing.
+A descending probe bounds contracting loops, a growing bound has a rate, and an integer bound past int32 becomes the whole int32 range.
+Audio inputs are unbounded, and integer arithmetic wraps in its bounds.
 Promotion inserts casts around simplification to preserve Faust conversion behavior.
 Ordered arithmetic normalization preserves reproducible association, which affects numerical results in feedback networks.
+In a sum, terms reading recursive state come last.
+A table index is clamped unless its interval is in range and no float conversion contributes to it.
+
+Constant propagation runs on the normalized graph before lowering.
+A value whose interval is a single point becomes that constant unless its subtree contains an attach or a bargraph.
+A control with one possible value is therefore absent from both the Plan and the UI.
+`Graph::Outs` is the normalized graph, and `Graph::Lowered` is the propagated graph that `Lower` and `Ui` read.
+The simplifier appends each division, remainder, `fmod` and `remainder` built with a constant zero divisor to `Signals::DivisionsByZero`.
+`Graph` rejects a program that adds one during normalization, `Lower` rejects one that adds one during constant propagation, and `Graph` rejects a program without outputs.
 
 Plan lowering schedules init, control, and sample instructions with numbered values.
 Instance storage retains values read across bands or defined under guards.
 Each executor owns its temporary storage.
 Each delayed signal uses one history buffer sized for its maximum delay.
+A delayed signal that reads a group still being emitted is read from its history first and computed after that group.
 Bounded init loops fill tables and waveforms.
 Guards preserve inactive outputs in state fields across frames.
 Select instructions evaluate all branches before selecting a result.
 Table dependencies order reads after writes, and attach retains the attached operand's effects.
+A delayed attach has its own history buffer.
 
 The instance resolves scalar foreign symbols through a host registry.
 Unresolved symbols produce diagnostics and zero-valued reads.
@@ -223,17 +251,18 @@ The compiler covers Faust's definition language, block-diagram algebra, signal p
 Scope includes lexical environments, pattern matching, imports, iterations, metadata, route, local-definition modification, and modulation.
 Fixed-point code generation, additional text backends, reference API compatibility, MIDI/OSC, polyphony, and compiling foreign C are outside the current scope.
 
-The oracle covers 94 programs at five levels:
+The oracle covers 101 programs at five levels:
 
 | Output | Comparison |
 |---|---|
 | .box | Declared metadata, channel counts, and numerical behavior |
-| .nonorm.sig | Unnormalized signal graph structure and literals |
+| .nonorm.sig | Unnormalized signal graph structure and literals, up to member order within a group |
 | .type | Supported nature, variability, and interval projections |
 | .fir | Reference parser and UI structure |
 | .ir | Reference impulse protocol and numerical tolerance |
 
 Regeneration uses the pinned reference compiler, explicit corpus search paths, and double precision.
+Precision bits follow the reference's unchecked float-to-int casts as ARM64 evaluates them.
 Tests require every corpus program to compile and compare numerical results independently.
 Focused probes cover conversion, remainder, shifts, composition, routing, and index clamping.
 

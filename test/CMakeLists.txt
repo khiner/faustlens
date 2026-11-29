@@ -40,6 +40,7 @@ add_executable(faustlens_tests
     unit/EvalTest.cpp
     unit/QueryTest.cpp
     unit/MigrateTest.cpp
+    unit/NormalizeTest.cpp
     unit/NativeTest.cpp
     unit/DifferentiateTest.cpp
     unit/ArtifactTest.cpp)
@@ -89,4 +90,7 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     set_tests_properties(artifact_compile PROPERTIES FIXTURES_SETUP artifact)
     add_test(NAME artifact_run COMMAND faustlens_artifact_test "${CMAKE_CURRENT_BINARY_DIR}/artifact.f64")
     set_tests_properties(artifact_run PROPERTIES FIXTURES_REQUIRED artifact)
+    add_test(NAME cli_rejects_syntax_error COMMAND faustlens_cli
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/syntax_error.dsp" -o "${CMAKE_CURRENT_BINARY_DIR}/syntax_error.f64")
+    set_tests_properties(cli_rejects_syntax_error PROPERTIES WILL_FAIL TRUE)
 endif()

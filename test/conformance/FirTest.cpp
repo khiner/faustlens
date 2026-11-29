@@ -67,7 +67,7 @@ TEST_CASE("the `.fir` reader is total over the reference corpus") {
 
     for (const std::string &f : failures) MESSAGE(f);
     CHECK(failures.empty());
-    CHECK(files == 94);
+    CHECK(files == 101);
 
     const std::set<std::string> known_callables = {
         "AddButtonInst",
@@ -204,6 +204,6 @@ TEST_CASE("the `.fir` DSP struct reads as fields with shapes") {
 
     for (const std::string &f : failures) MESSAGE(f);
     CHECK(failures.empty());
-    CHECK(files == 94);
+    CHECK(files == 101);
     CHECK(types == std::set<std::string>{"FAUSTFLOAT", "Soundfile*", "double", "int"});
 }

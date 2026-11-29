@@ -121,7 +121,7 @@ TEST_CASE("UI trees match the reference corpus") {
 
 TEST_CASE("control paths are unique across the reference corpus") {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         const Program program(path);

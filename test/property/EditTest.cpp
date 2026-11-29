@@ -138,7 +138,7 @@ TEST_CASE("wrap and insert: a new stage leaves every other node's bytes alone") 
         return !e || ck.Run("compose", i, e);
     });
     Report(m, "compositions");
-    CHECK(m.A == 403259);
+    CHECK(m.A == 426061);
 }
 
 TEST_CASE("delete: removing a stage leaves the other one's bytes alone") {
@@ -148,7 +148,7 @@ TEST_CASE("delete: removing a stage leaves the other one's bytes alone") {
         return !e || ck.Run("delete", i, e, {}, i);
     });
     Report(m, "deletions");
-    CHECK(m.A == 235198);
+    CHECK(m.A == 240422);
 }
 
 TEST_CASE("retext: a changed literal or label leaves its siblings' bytes alone") {
@@ -159,7 +159,7 @@ TEST_CASE("retext: a changed literal or label leaves its siblings' bytes alone")
         return !e || ck.Run("retext", i, e);
     });
     Report(m, "retexts");
-    CHECK(m.A == 115367);
+    CHECK(m.A == 120746);
 }
 
 TEST_CASE("rewire: a route's other entries keep their bytes") {
@@ -180,7 +180,7 @@ TEST_CASE("rewire: a route's other entries keep their bytes") {
     for (const std::string &s : m.Failures) MESSAGE(s);
     MESSAGE("rewires at ", m.A, " routes, skipping ", m.Skipped, " generated");
     CHECK(m.Failures.empty());
-    CHECK(m.A == 46);
+    CHECK(m.A == 55);
 }
 
 TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identical") {
@@ -221,6 +221,6 @@ TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identica
     for (const std::string &s : m.Failures) MESSAGE(s);
     MESSAGE("identity retexts at ", m.A, " refs, identity connects at ", m.B, " routes");
     CHECK(m.Failures.empty());
-    CHECK(m.A == 113714);
-    CHECK(m.B == 21);
+    CHECK(m.A == 118943);
+    CHECK(m.B == 22);
 }

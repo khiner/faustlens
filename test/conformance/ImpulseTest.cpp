@@ -36,10 +36,9 @@ bool ReadsBlockSize(const std::string &name) { return name == "bs"; }
 
 bool ReadHarnessSound(void *, const std::string &, uint32_t part, std::vector<std::vector<double>> &ch, int32_t &rate) {
     ch.assign(2, std::vector<double>(4096));
-    for (int32_t s = 0; s < 4096; ++s) {
-        const double v = std::sin(part + (2 * M_PI * double(s) / 4096.0));
-        ch[0][s] = ch[1][s] = v;
-    }
+    // Each channel has its own phase, so a read beyond the stored channels differs unless it wraps.
+    for (int32_t s = 0; s < 4096; ++s)
+        for (int32_t c = 0; c < 2; ++c) ch[c][s] = std::sin(part + c + (2 * M_PI * double(s) / 4096.0));
     rate = 44100;
     return true;
 }
@@ -220,7 +219,7 @@ TEST_CASE("source programs and reference diagrams match the reference impulse re
     for (bool diagrams : {false, true}) {
         INFO(diagrams);
         auto paths = DspPaths();
-        REQUIRE(paths.size() == 94);
+        REQUIRE(paths.size() == 101);
         if (diagrams)
             for (auto &path : paths) path = OracleDir() / (path.stem().string() + ".box");
         const auto verdicts = MapEach<Verdict>(paths, Measure);
@@ -236,7 +235,7 @@ TEST_CASE("source programs and reference diagrams match the reference impulse re
 TEST_CASE("native corpus responses and final state match the interpreter at full precision") {
     const auto same = [](double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b); };
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         const Program program(path);

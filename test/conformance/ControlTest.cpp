@@ -126,7 +126,7 @@ template<class Backend> Result Measure(const fs::path &path) {
 
 TEST_CASE_TEMPLATE("control changes affect only dependent outputs", Backend, FAUSTLENS_TEST_EXECUTORS) {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     const auto results = MapEach<Result>(paths, Measure<Backend>);
     REQUIRE(results.size() == paths.size());
     for (const auto &result : results) {

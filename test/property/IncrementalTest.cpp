@@ -175,7 +175,7 @@ Verdict Sweep(const fs::path &path) {
 
 TEST_CASE("incremental compilation matches fresh compilation") {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     const auto results = MapEach<Verdict>(paths, Sweep);
     REQUIRE(results.size() == paths.size());
     for (const auto &result : results) {

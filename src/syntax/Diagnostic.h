@@ -14,6 +14,7 @@ enum class Code : uint16_t {
     SynUnexpectedToken,
     SynUnterminatedComment,
     SynUnterminatedString,
+    SynInvalidString,
     SynUnterminatedMdoc,
     SynEmptyCase,
     SynBadListingAttribute,
@@ -35,9 +36,12 @@ enum class Code : uint16_t {
     EvalBadModulationCircuit,
     EvalNoModulationTarget, // warning
     EvalInvalidPattern,
+    EvalInvalidRoute,
     PropUnsupported,
     PropDuplicatePath,
     PropDuplicateBargraphPath, // warning
+    PropDivisionByZero,
+    PropNoOutput,
     InfoPrecisionFiltered,
     Count_
 };

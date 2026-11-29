@@ -3,6 +3,7 @@
 #include "signal/Simplify.h"
 
 #include <format>
+#include <unordered_set>
 #include <utility>
 
 namespace faustlens {
@@ -111,7 +112,7 @@ std::vector<SigId> Propagator::Fail(BoxId b, std::string_view why) {
 }
 
 SigId Propagator::Bin(BinOpCode b, SigId x, SigId y) {
-    if (IsNum(Sigs, x) && IsNum(Sigs, y)) return SimpBinOp(Sigs, b, x, y);
+    if ((IsNum(Sigs, x) && IsNum(Sigs, y)) || (b == BinOpCode::Rem && IsZeroNum(Sigs, y))) return SimpBinOp(Sigs, b, x, y);
     return Sigs.MakeBin(b, x, y);
 }
 
@@ -169,6 +170,7 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
         case BoxKind::Slot: {
             for (size_t i = Slots.size(); i-- > 0;)
                 if (Slots[i].first == box) return one(Slots[i].second);
+            if (Constants) return one(Sigs.MakeLeaf(SigKind::Input, 10000 + box));
             return Fail(box, "unbound slot");
         }
 
@@ -316,10 +318,26 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             l1.insert(l1.end(), in.begin(), in.end());
             const std::vector<SigId> body = Propagate(kids[0], std::move(l1));
 
-            // Keep projections for branches without self-reference.
+            std::vector<uint8_t> closed(static_cast<size_t>(out1), 0);
+            if (Constants) {
+                for (int32_t p = 0; p < out1; ++p) {
+                    bool reads = false;
+                    std::unordered_set<SigId> seen;
+                    std::vector<SigId> stack{body[p]};
+                    while (!stack.empty() && !reads) {
+                        const SigId id = stack.back();
+                        stack.pop_back();
+                        if (!seen.insert(id).second) continue;
+                        reads = id == g;
+                        for (const SigId c : Sigs.Children(id)) stack.push_back(c);
+                    }
+                    closed[p] = !reads;
+                }
+            }
+
             const SigId group = Sigs.CloseRec(g, body);
             std::vector<SigId> out(static_cast<size_t>(out1));
-            for (int32_t p = 0; p < out1; ++p) out[p] = Delay(Sigs.Make(SigKind::Proj, 0, uint32_t(p), 0, {group}), Sigs.MakeInt(0));
+            for (int32_t p = 0; p < out1; ++p) out[p] = closed[p] ? body[p] : Delay(Sigs.Make(SigKind::Proj, 0, uint32_t(p), 0, {group}), Sigs.MakeInt(0));
             return out;
         }
 

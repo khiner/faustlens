@@ -80,7 +80,7 @@ TEST_CASE("token coverage over the whole corpus") {
         ++files;
     }
     MESSAGE("token coverage over ", files, " files");
-    CHECK(files == 693);
+    CHECK(files == 689);
 }
 
 TEST_CASE("the corpus parses, and the pinned rejections are rejected") {
@@ -106,8 +106,8 @@ TEST_CASE("the corpus parses, and the pinned rejections are rejected") {
     CHECK(unexpected_rejections.empty());
     CHECK(unexpected_accepts.empty());
     MESSAGE("accepted ", accepted, ", pinned rejections ", rejected);
-    CHECK(accepted == 671);
-    CHECK(rejected == 22);
+    CHECK(accepted == 665);
+    CHECK(rejected == 24);
 }
 
 TEST_CASE("printer round trips over the whole corpus") {

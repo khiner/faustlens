@@ -114,12 +114,12 @@ TEST_CASE("the `.type` reader is total over the reference corpus") {
 
     for (const std::string &f : failures) MESSAGE(f);
     CHECK(failures.empty());
-    CHECK(files == 94);
+    CHECK(files == 101);
 
-    // Interpret two-letter headers as tuplets and ? as an undetermined dimension.
+    // Recursive groups have no type, so the dump has no tuplet header. ? is an undetermined dimension.
     const std::set<std::string> known = {
-        "BE",    "SE",    "SI",    "NBEV?", "NBEVN", "NBIVN", "NKCVN", "NKIV?", "NKIVN", "NSCS?", "NSCSN", "NSCVN", "NSES?", "NSESN", "NSEV?", "NSEVN", "NSIS?",
-        "NSISN", "RBCVN", "RBESN", "RBEV?", "RBEVN", "RKCVN", "RKIV?", "RKIVN", "RSCSN", "RSCVN", "RSES?", "RSESN", "RSEV?", "RSEVN", "RSIS?", "RSISN", "RSIVN",
+        "NBEV?", "NBEVN", "NBIVN", "NKCVN", "NKIV?", "NKIVN", "NSCS?", "NSCSN", "NSCVN", "NSES?", "NSESN", "NSEV?", "NSEVN", "NSIS?", "NSISN", "RBCVN",
+        "RBESN", "RBEV?", "RBEVN", "RKCVN", "RKIV?", "RKIVN", "RSCSN", "RSCVN", "RSES?", "RSESN", "RSEV?", "RSEVN", "RSIS?", "RSISN", "RSIVN",
     };
     CheckVocabulary("header", codes, known);
 }

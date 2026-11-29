@@ -141,7 +141,7 @@ TEST_CASE("Plan hashing separates programs that differ only in an instruction's 
 
 TEST_CASE("Plans are well formed across the reference corpus") {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         const Program prog(path);
@@ -153,10 +153,10 @@ TEST_CASE("Plans are well formed across the reference corpus") {
         check.Run(plan);
         for (const auto &error : check.Bad) FAIL_CHECK(error);
 
-        const auto maxd = MaxDelays(prog.Sigs, InferIntervals(prog.Sigs), prog.Outs);
+        const auto maxd = MaxDelays(prog.Sigs, InferIntervals(prog.Sigs), prog.Lowered());
         REQUIRE_MESSAGE(maxd, (maxd ? "" : maxd.error()));
         std::map<std::pair<SigId, uint32_t>, int> available;
-        for (const auto &line : DelayLines(prog.Sigs, *maxd, InferNatures(prog.Sigs), prog.Outs)) {
+        for (const auto &line : DelayLines(prog.Sigs, *maxd, InferNatures(prog.Sigs), prog.Lowered())) {
             CHECK(line.Extent > uint32_t(line.MaxDelay));
             ++available[{line.Sig, line.Extent}];
         }

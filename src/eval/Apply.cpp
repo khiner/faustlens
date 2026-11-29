@@ -108,14 +108,17 @@ BoxId Evaluator::Apply(BoxId fun, std::span<const BoxId> args, ValueId subject) 
 
     const std::vector<ValueId> kids = TermKids(abstr);
     BoxId arg = args[0];
-    if (const auto v = FoldConstant(Boxes, arg)) arg = MakeNum(Boxes, *v);
+    if (const BoxId num = Numeric(arg, subject); num != NoBox) {
+        if (Boxes.IsError(num)) return num;
+        arg = num;
+    }
     const EnvId inner = Envs.PushValue(env, Terms.Get(kids[0]).Payload, BindKind::Value, arg);
     return Apply(Eval(kids[1], inner), args.subspan(1), subject);
 }
 
 // Fold closed scalar patterns so `f(2+3)` matches `f(5)`.
 BoxId Evaluator::SimplifyPattern(BoxId p) {
-    if (const auto v = FoldConstant(Boxes, p)) return MakeNum(Boxes, *v);
+    if (const BoxId num = Numeric(p, NoTerm); num != NoBox) return num;
     if (!Structural(Boxes.KindOf(p))) return p;
     std::vector<BoxId> kids;
     for (const BoxId c : BoxKids(p)) kids.push_back(SimplifyPattern(c));

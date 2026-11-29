@@ -77,7 +77,7 @@ TEST_CASE("the `.sig` reader is total over the reference corpus") {
 
     for (const std::string &s : failures) MESSAGE(s);
     CHECK(failures.empty());
-    CHECK(files == 188);
+    CHECK(files == 202);
 
     std::vector<std::string> unknown;
     for (const std::string &o : ops)

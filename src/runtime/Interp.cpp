@@ -174,7 +174,8 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
                     case Ext::Log10: v = std::log10(x); break;
                     case Ext::Max: v = std::max(x, y); break;
                     case Ext::Min: v = std::min(x, y); break;
-                    case Ext::Pow: v = std::pow(x, y); break;
+                    // An integer power is rounded to nearest, so an inexact libm result is not truncated to one less.
+                    case Ext::Pow: v = i.Nature == Nature::Int ? std::rint(std::pow(x, y)) : std::pow(x, y); break;
                     case Ext::Remainder: v = std::remainder(x, y); break;
                     case Ext::Rint: v = std::rint(x); break;
                     case Ext::Round: v = std::round(x); break;

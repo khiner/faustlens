@@ -2,10 +2,16 @@
 
 #include "signal/NormalForm.h"
 #include "signal/Promote.h"
+#include "signal/RecGroups.h"
 #include "signal/Rewrite.h"
+#include "signal/Type.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace faustlens {
@@ -62,19 +68,22 @@ bool BothInt(const Signals &s, SigId a, SigId b) { return IsIntNode(s, a) && IsI
 SigId Compute(Signals &s, BinOpCode op, SigId x, SigId y) {
     const bool ints = BothInt(s, x, y);
     const double a = NumOf(s, x), b = NumOf(s, y);
+    // Integer results wrap, and INT32_MIN divided by -1 is INT32_MIN with a zero remainder.
+    const uint32_t i = ints ? uint32_t(s.IntValue(x)) : 0, j = ints ? uint32_t(s.IntValue(y)) : 0;
     switch (op) {
-        case BinOpCode::Add: return ints ? s.MakeInt(s.IntValue(x) + s.IntValue(y)) : s.MakeReal(a + b);
-        case BinOpCode::Sub: return ints ? s.MakeInt(s.IntValue(x) - s.IntValue(y)) : s.MakeReal(a - b);
-        case BinOpCode::Mul: return ints ? s.MakeInt(s.IntValue(x) * s.IntValue(y)) : s.MakeReal(a * b);
+        case BinOpCode::Add: return ints ? s.MakeInt(int32_t(i + j)) : s.MakeReal(a + b);
+        case BinOpCode::Sub: return ints ? s.MakeInt(int32_t(i - j)) : s.MakeReal(a - b);
+        case BinOpCode::Mul: return ints ? s.MakeInt(int32_t(i * j)) : s.MakeReal(a * b);
         case BinOpCode::Div: {
-            if (b == 0) return NoSig; // preserve division by zero
+            if (b == 0) return s.DivisionsByZero.push_back(s.MakeBin(op, x, y)), NoSig;
             if (!ints) return s.MakeReal(a / b);
-            const int32_t q = s.IntValue(x) / s.IntValue(y);
+            const int32_t q = int32_t(j) == -1 ? int32_t(0u - i) : int32_t(i) / int32_t(j);
             return double(q) == a / b ? s.MakeInt(q) : s.MakeReal(a / b);
         }
         case BinOpCode::Rem:
-            if (b == 0) return NoSig;
-            return ints ? s.MakeInt(s.IntValue(x) % s.IntValue(y)) : s.MakeReal(std::fmod(a, b));
+            if (b == 0) return s.DivisionsByZero.push_back(s.MakeBin(op, x, y)), NoSig;
+            if (!ints) return s.MakeReal(std::fmod(a, b));
+            return s.MakeInt(int32_t(j) == -1 ? 0 : int32_t(i) % int32_t(j));
         case BinOpCode::LeftShift: return s.MakeInt(int32_t(uint32_t(AsI(s, x)) << (AsI(s, y) & 31)));
         case BinOpCode::RightShift: return s.MakeInt(AsI(s, x) >> (AsI(s, y) & 31));
         case BinOpCode::LRightShift: return s.MakeInt(int32_t(uint32_t(AsI(s, x)) >> (AsI(s, y) & 31)));
@@ -91,7 +100,7 @@ SigId Compute(Signals &s, BinOpCode op, SigId x, SigId y) {
     }
 }
 
-SigId Negate(Signals &s, SigId n) { return IsIntNode(s, n) ? s.MakeInt(-s.IntValue(n)) : s.MakeReal(-s.RealValue(n)); }
+SigId Negate(Signals &s, SigId n) { return IsIntNode(s, n) ? s.MakeInt(int32_t(0u - uint32_t(s.IntValue(n)))) : s.MakeReal(-s.RealValue(n)); }
 
 } // namespace
 
@@ -103,11 +112,42 @@ bool IsNum(const Signals &s, SigId id) {
 bool IsBinOp(const Signals &s, SigId id, BinOpCode op) { return s.KindOf(id) == SigKind::BinOp && BinOpCode(s.Get(id).Form) == op; }
 
 // Apply one rewrite per node to match the reference, preserving expressions such as -1*(-1*x).
+namespace {
+
+// Apply the rules that hold for every binary operator: neutral and absorbing operands, and x op x.
+SigId Identities(Signals &s, BinOpCode op, SigId x, SigId y) {
+    const OpAlgebra &alg = Algebra[size_t(op)];
+    if (Holds(s, alg.LeftNeutral, x)) return y;
+    if (Holds(s, alg.LeftAbsorbing, x)) return x;
+    if (Holds(s, alg.RightNeutral, y)) return x;
+    if (Holds(s, alg.RightAbsorbing, y)) return y;
+    if (x != y) return NoSig;
+    switch (op) {
+        case BinOpCode::AND:
+        case BinOpCode::OR: return x;
+        case BinOpCode::GE:
+        case BinOpCode::LE:
+        case BinOpCode::EQ: return s.MakeInt(1);
+        case BinOpCode::GT:
+        case BinOpCode::LT:
+        case BinOpCode::NE:
+        case BinOpCode::Rem:
+        case BinOpCode::XOR: return s.MakeInt(0);
+        default: return NoSig;
+    }
+}
+
+} // namespace
+
 SigId SimpBinOp(Signals &s, BinOpCode op, SigId x, SigId y) {
     if (IsNum(s, x) && IsNum(s, y)) {
         const SigId v = Compute(s, op, x, y);
         if (v != NoSig) return v;
         return s.MakeBin(op, x, y);
+    }
+    if ((op == BinOpCode::Div || op == BinOpCode::Rem) && IsZeroNum(s, y)) {
+        s.DivisionsByZero.push_back(s.MakeBin(op, x, y));
+        return s.DivisionsByZero.back();
     }
 
     if (op == BinOpCode::Mul)
@@ -125,34 +165,25 @@ SigId SimpBinOp(Signals &s, BinOpCode op, SigId x, SigId y) {
                 return IsOneNum(s, m) ? v2 : s.MakeBin(BinOpCode::Mul, m, v2);
             }
 
-    if (op == BinOpCode::Sub && IsZeroNum(s, x)) return s.MakeBin(BinOpCode::Mul, s.MakeInt(-1), y);
+    // Simplify the negation again so 0 - (-1 * y) reduces to y.
+    if (op == BinOpCode::Sub && IsZeroNum(s, x)) return SimpBinOp(s, BinOpCode::Mul, s.MakeInt(-1), y);
 
-    const OpAlgebra &alg = Algebra[size_t(op)];
-    if (Holds(s, alg.LeftNeutral, x)) return y;
-    if (Holds(s, alg.LeftAbsorbing, x)) return x;
-    if (Holds(s, alg.RightNeutral, y)) return x;
-    if (Holds(s, alg.RightAbsorbing, y)) return y;
-
-    if (x == y) {
-        switch (op) {
-            case BinOpCode::AND:
-            case BinOpCode::OR: return x;
-            case BinOpCode::GE:
-            case BinOpCode::LE:
-            case BinOpCode::EQ: return s.MakeInt(1);
-            case BinOpCode::GT:
-            case BinOpCode::LT:
-            case BinOpCode::NE:
-            case BinOpCode::Rem:
-            case BinOpCode::XOR: return s.MakeInt(0);
-            default: break;
-        }
-    } else if (op == BinOpCode::AND || op == BinOpCode::OR) {
+    if (const SigId r = Identities(s, op, x, y); r != NoSig) return r;
+    if (x != y && (op == BinOpCode::AND || op == BinOpCode::OR)) {
         if (IsOneNum(s, x) && IsBool(s, y)) return op == BinOpCode::AND ? y : s.MakeInt(1);
         if (IsOneNum(s, y) && IsBool(s, x)) return op == BinOpCode::AND ? x : s.MakeInt(1);
     }
 
     return s.MakeBin(op, x, y);
+}
+
+SigId FoldBinOp(Signals &s, BinOpCode op, SigId x, SigId y) {
+    if (IsNum(s, x) && IsNum(s, y)) {
+        const SigId v = Compute(s, op, x, y);
+        return v != NoSig ? v : s.MakeBin(op, x, y);
+    }
+    const SigId r = Identities(s, op, x, y);
+    return r != NoSig ? r : s.MakeBin(op, x, y);
 }
 
 SigId SimpIntCast(Signals &s, SigId x) {
@@ -224,6 +255,11 @@ SigId SimpExtended(Signals &s, Ext e, std::span<const SigId> args) {
         return s.MakeInt(r);
     }
 
+    if ((e == Ext::Fmod || e == Ext::Remainder) && args.size() == 2 && IsZeroNum(s, args[1])) {
+        s.DivisionsByZero.push_back(s.Make(SigKind::Extended, uint8_t(e), 0, 0, args));
+        return s.DivisionsByZero.back();
+    }
+
     bool all_num = !args.empty();
     for (const SigId a : args) all_num = all_num && IsNum(s, a);
     if (all_num) {
@@ -234,10 +270,7 @@ SigId SimpExtended(Signals &s, Ext e, std::span<const SigId> args) {
             case Ext::Abs: return ints ? s.MakeInt(std::abs(s.IntValue(args[0]))) : s.MakeReal(std::fabs(a));
             case Ext::Min: return ints ? s.MakeInt(int32_t(std::min(a, b))) : s.MakeReal(std::min(a, b));
             case Ext::Max: return ints ? s.MakeInt(int32_t(std::max(a, b))) : s.MakeReal(std::max(a, b));
-            case Ext::Pow: {
-                const double p = std::pow(a, b);
-                return ints ? s.MakeInt(int32_t(p)) : s.MakeReal(p);
-            }
+            case Ext::Pow: return s.MakeReal(std::pow(a, b));
             case Ext::Acos: return s.MakeReal(std::acos(a));
             case Ext::Asin: return ints ? s.MakeInt(int32_t(std::asin(a))) : s.MakeReal(std::asin(a));
             case Ext::Atan: return s.MakeReal(std::atan(a));
@@ -297,9 +330,120 @@ std::vector<SigId> Simplify(Signals &s, std::span<const SigId> roots, bool add_n
     });
 }
 
+std::string_view DivisionName(const Signals &s, SigId id) {
+    if (s.KindOf(id) == SigKind::BinOp) return BinOpCode(s.Get(id).Form) == BinOpCode::Div ? "/" : "%";
+    return Ext(s.Get(id).Form) == Ext::Fmod ? "fmod" : "remainder";
+}
+
+SigId SimplifyConstant(Signals &s, SigId root, bool add_normal_form) {
+    const auto is_bound = [&s](SigId id) {
+        return s.KindOf(id) == SigKind::Extended && (Ext(s.Get(id).Form) == Ext::Lowest || Ext(s.Get(id).Form) == Ext::Highest);
+    };
+    SigId r = Simplify(s, {&root, 1}, add_normal_form)[0];
+    for (;;) {
+        bool any = false;
+        std::unordered_set<SigId> seen;
+        std::vector<SigId> stack{r};
+        while (!stack.empty() && !any) {
+            const SigId id = stack.back();
+            stack.pop_back();
+            if (!seen.insert(id).second) continue;
+            any = is_bound(id);
+            for (const SigId c : s.Children(id)) stack.push_back(c);
+        }
+        if (!any) return r;
+        // Replace each bound whose operand contains no other bound, then simplify again.
+        const std::vector<Interval> iv = InferIntervals(s);
+        r = Rewrite(s, {&r, 1}, [&](SigId id, std::span<const SigId> k) {
+            if (!is_bound(id) || k[0] != s.Child(id, 0)) return s.Rebuild(id, k);
+            return s.MakeReal(Ext(s.Get(id).Form) == Ext::Lowest ? iv[k[0]].Lo : iv[k[0]].Hi);
+        })[0];
+        r = Simplify(s, {&r, 1}, add_normal_form)[0];
+    }
+}
+
 std::vector<SigId> Normalize(Signals &s, std::span<const SigId> roots, bool add_normal_form) {
-    const std::vector<SigId> promoted = Promote(s, roots);
+    const std::vector<SigId> grouped = NormalizeRecGroups(s, roots);
+    const std::vector<SigId> promoted = Promote(s, grouped);
     return ClampTables(s, Promote(s, Simplify(s, promoted, add_normal_form)));
+}
+
+std::vector<SigId> PropagateConstants(Signals &s, std::span<const SigId> roots, std::unordered_map<SigId, SigId> &memo) {
+    const std::vector<Interval> iv = InferIntervals(s);
+    const std::vector<Nature> nat = InferNatures(s);
+
+    // An attach or a bargraph has an effect besides its value, so a subtree containing one is not replaced.
+    // The search stops at a projection, because a group's definitions are not its operands.
+    std::unordered_map<SigId, bool> effect;
+    const auto has_effect = [&](this auto &&self, SigId t) -> bool {
+        if (const auto it = effect.find(t); it != effect.end()) return it->second;
+        const SigKind k = s.KindOf(t);
+        bool found = k == SigKind::Attach || k == SigKind::VBargraph || k == SigKind::HBargraph;
+        if (!found && k != SigKind::Proj)
+            for (const SigId c : s.Children(t)) found = found || self(c);
+        return effect[t] = found;
+    };
+    const auto is_point = [&](SigId id) {
+        const SigKind k = s.KindOf(id);
+        return k != SigKind::Int && k != SigKind::Real && k != SigKind::Rec && iv[id].Lo == iv[id].Hi && !has_effect(id);
+    };
+
+    // Collect the single-valued nodes, without descending below one, and every ancestor of one.
+    std::unordered_map<SigId, std::vector<SigId>> parents;
+    std::vector<SigId> changed;
+    Reachable(s, roots, [&](SigId id) {
+        if (is_point(id)) {
+            changed.push_back(id);
+            return false;
+        }
+        for (const SigId c : s.Children(id)) parents[c].push_back(id);
+        return true;
+    });
+    std::unordered_set<SigId> dirty(changed.begin(), changed.end());
+    while (!changed.empty()) {
+        const SigId id = changed.back();
+        changed.pop_back();
+        if (const auto it = parents.find(id); it != parents.end())
+            for (const SigId p : it->second)
+                if (dirty.insert(p).second) changed.push_back(p);
+    }
+
+    // Rebuild only those nodes, so every other node and group has the same id as before.
+    const auto rebuild = [&](this auto &&self, SigId id) -> SigId {
+        if (!dirty.contains(id)) return id;
+        if (const auto it = memo.find(id); it != memo.end()) return it->second;
+        const std::vector<SigId> old(s.Children(id).begin(), s.Children(id).end());
+        const ValueId saved = s.OriginNow;
+        s.OriginNow = s.OriginOf(id);
+        SigId r;
+        if (s.KindOf(id) == SigKind::Rec) {
+            const SigId open = s.OpenRec();
+            memo[id] = open;
+            std::vector<SigId> branches;
+            branches.reserve(old.size());
+            for (const SigId branch : old) branches.push_back(self(branch));
+            r = s.CloseRec(open, branches);
+        } else if (is_point(id)) {
+            const double v = iv[id].Lo;
+            const SigId value = nat[id] == Nature::Int ? s.MakeInt(v >= 2147483647.0 ? INT32_MAX : v <= -2147483648.0 ? INT32_MIN : int32_t(v)) : s.MakeReal(v);
+            // A constant generator stays wrapped in Gen.
+            r = s.KindOf(id) == SigKind::Gen ? s.Make(SigKind::Gen, {value}) : value;
+        } else {
+            std::vector<SigId> kids;
+            kids.reserve(old.size());
+            for (const SigId c : old) kids.push_back(self(c));
+            // Renormalize a delay whose amount or operand became constant.
+            if (s.KindOf(id) == SigKind::Delay && kids != old) r = SimpDelay(s, kids[0], kids[1]);
+            else if (s.KindOf(id) == SigKind::BinOp) r = FoldBinOp(s, BinOpCode(s.Get(id).Form), kids[0], kids[1]);
+            else r = s.Rebuild(id, kids);
+        }
+        s.OriginNow = saved;
+        return memo[id] = r;
+    };
+    std::vector<SigId> out;
+    out.reserve(roots.size());
+    for (const SigId r : roots) out.push_back(rebuild(r));
+    return out;
 }
 
 } // namespace faustlens

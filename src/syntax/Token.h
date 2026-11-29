@@ -11,6 +11,8 @@ enum class Tok : uint8_t {
     Whitespace,
     LineComment,
     BlockComment,
+    // Characters in a listing tag that are not part of an attribute. The reference lexer skips them.
+    LstSkipped,
 
     BDoc,
     EDoc,
@@ -199,7 +201,7 @@ struct Spelling {
 // Return word tokens sorted by spelling, excluding listing attributes.
 std::span<const Spelling> Keywords();
 
-constexpr bool IsTrivia(Tok k) { return k == Tok::Whitespace || k == Tok::LineComment || k == Tok::BlockComment; }
+constexpr bool IsTrivia(Tok k) { return k == Tok::Whitespace || k == Tok::LineComment || k == Tok::BlockComment || k == Tok::LstSkipped; }
 
 constexpr bool IsComment(Tok k) { return k == Tok::LineComment || k == Tok::BlockComment; }
 

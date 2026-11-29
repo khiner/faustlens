@@ -36,6 +36,7 @@ build-native/cli/faustlens-compile program.dsp -o program.f64
 ```
 
 `-I directory` adds an import search path.
+The CLI prints every diagnostic and exits with a nonzero status, without writing the artifact, when one is an error.
 The `.f64` artifact contains ARM64 code, relocations, Plan data, controls, and instance layout for loading without source or recompilation.
 It uses the FaustLens runtime ABI and requires the same trust as a native library.
 Compilation allocates no DSP state or executable memory and requires no JIT entitlement.
@@ -115,8 +116,12 @@ Real arithmetic and state use binary64, with floating-point reassociation and im
 Execution preserves the calling thread's rounding and denormal settings.
 Integer arithmetic uses signed 32-bit values with wrapping add, subtract, and multiply.
 Float-to-int conversion truncates, saturates outside the integer range, and maps NaN to zero.
+An integer power with a run-time exponent is computed in binary64 and rounded to nearest before that conversion.
+A constant integer power is an integer only for a positive exponent.
 Integer shift counts use their low five bits.
 Integer division by zero produces zero, and remainder by zero preserves the dividend.
+A divisor that simplifies to a constant zero is a compile error, as is a program without outputs.
+A constant expression, such as an iteration count or a numeric pattern argument, is the number its signal simplifies to.
 Dividing `INT32_MIN` by -1 produces `INT32_MIN` with zero remainder.
 Field accesses clamp unsigned indices to the last slot and treat a zero extent as one slot.
 Explicit Plan bitcasts produce a compilation diagnostic.

@@ -26,20 +26,6 @@ std::pair<double, int> NearZero(const Interval &x) {
     return {MinValAbs(x), SignMinValAbs(x)};
 }
 
-// Return INT_MIN when the bound cannot be determined.
-int ExactPrecisionUnary(double (*f)(double), long double x, long double u) {
-    const double d = std::abs((f(double(x + u)) - f(double(x))));
-    if (!(d > 0) || !std::isfinite(d)) return INT_MIN;
-    const double r = std::floor(std::log2(d));
-    if (!std::isfinite(r)) return INT_MIN;
-    return int(r);
-}
-
-int Precision(double (*f)(double), long double x, long double u, int fallback) {
-    const int p = ExactPrecisionUnary(f, x, u);
-    return p == INT_MIN ? fallback : p;
-}
-
 // Define infinity times zero as zero for interval arithmetic.
 double SpecialMult(double a, double b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
 
@@ -51,10 +37,25 @@ int ToInt(double v) {
     return int(v);
 }
 
+// Convert as ARM64 does, where the reference's unchecked casts give 0 for NaN and saturate otherwise.
+// A zero difference therefore yields INT_MIN, which selects the analytic fallback.
+int ExactPrecisionUnary(double (*f)(double), long double x, long double u) { return ToInt(std::floor(std::log2(std::abs(f(double(x + u)) - f(double(x)))))); }
+
+int Precision(double (*f)(double), long double x, long double u, int fallback) {
+    const int p = ExactPrecisionUnary(f, x, u);
+    return p == INT_MIN ? fallback : p;
+}
+
 // Wrap in two's complement without signed overflow.
 int WrapAdd(int a, int b) { return int(uint32_t(a) + uint32_t(b)); }
 
 int Twice(int a) { return WrapAdd(a, a); }
+
+// An integer result whose real range crosses either end of the int32 range can wrap to any int32 value.
+bool CrossesIntRange(double lo, double hi) {
+    constexpr double Min = double(INT_MIN), Max = double(INT_MAX);
+    return (lo <= Min - 1 && hi >= Min) || (lo <= Max && hi >= Max + 1);
+}
 
 int Taylor(double v) { return ToInt(std::floor(v)); }
 
@@ -191,27 +192,66 @@ Interval PositiveFMod(const Interval &x, const Interval &y) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
     const int n = ToInt(x.Lo / y.Hi);
     const int precision = std::min(x.Lsb, y.Lsb);
-    const double hi = x.Hi / (n + 1);
+    // The reference adds in int, and INT_MAX + 1 wraps to INT_MIN in its ARM64 build.
+    const double hi = x.Hi / int32_t(uint32_t(n) + 1);
     if (y.Hi <= hi) return {0.0, std::nexttoward(y.Hi, 0), precision};
     if (y.Lo <= hi) return {0.0, std::nexttoward(hi, 0), precision};
     return {x.Lo - n * y.Hi, x.Hi - n * y.Lo, precision};
 }
 
+int MultiplyLsb(int lsb, int exponent) { return int(std::clamp<int64_t>(int64_t(lsb) * exponent, INT_MIN + 1LL, INT_MAX)); }
+
 Interval IPow(const Interval &x, int k) {
     if (k == 0) return {1, 1, 0};
-    int precision = x.Lsb * k;
+    int precision = MultiplyLsb(x.Lsb, k);
     if (!x.HasZero()) {
         const double v = MinValAbs(x);
         const int sign = SignMinValAbs(x);
-        const int p1 = k * ToInt(std::log2(std::abs(v)));
         const double u = std::pow(2, x.Lsb);
         const double delta = std::abs(std::pow(1 + sign * u / v, k) - 1);
-        const int p2 = delta == 0 ? Taylor(std::log2(double(k)) + x.Lsb - std::log2(std::abs(v))) : Taylor(std::log2(delta));
-        precision = WrapAdd(p1, p2);
+        const double log_delta = delta == 0 ? std::log2(double(k)) + x.Lsb - std::log2(std::abs(v)) : std::log2(delta);
+        precision = ToInt(std::floor(double(k) * std::log2(std::abs(v)) + log_delta));
     }
     const double a = std::pow(x.Lo, k), b = std::pow(x.Hi, k);
-    if ((k % 2 == 0) && x.HasZero()) return {0, std::max(a, b), precision};
-    return {std::min(a, b), std::max(a, b), precision};
+    if ((k & 1) == 0) return {x.HasZero() ? 0 : std::min(a, b), std::max(a, b), precision};
+    return {a, b, precision};
+}
+
+bool IntegerPowerMayWrap(const Interval &x, int exponent) {
+    if (exponent <= 0) return false;
+    if (x.Lo < double(INT_MIN) || x.Hi > double(INT_MAX)) return true;
+    const double magnitude = std::max(std::abs(x.Lo), std::abs(x.Hi));
+    return magnitude > 1.0 && double(exponent) * std::log2(magnitude) >= 31.0;
+}
+
+// Raise to the nonnegative integer exponents covered by y.
+Interval IntervalIPow(const Interval &x, const Interval &y) {
+    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
+    const int y0 = std::max(0, SaturatedIntCast(y.Lo));
+    const int y1 = std::max(0, SaturatedIntCast(y.Hi));
+    if (x.Lsb >= 0 && y.Lsb >= 0 && IntegerPowerMayWrap(x, y1)) return {double(INT_MIN), double(INT_MAX), 0};
+    Interval z = IPow(x, y0);
+    if (y1 > y0) {
+        z = Reunion(z, IPow(x, y0 + 1));
+        z = Reunion(z, IPow(x, y1 - 1));
+        z = Reunion(z, IPow(x, y1));
+        z = Interval(z.Lo, z.Hi, std::min(z.Lsb, MultiplyLsb(x.Lsb, x.Lsb < 0 ? y1 : y0)));
+    }
+    return z;
+}
+
+// Widen libm results by two ulps within the function's image, because the target libm may round differently.
+// Points and integer results are exact, and a zero bound comes from an exact point.
+Interval LibmBounds(const Interval &r, double image_lo, double image_hi) {
+    if (r.IsEmpty() || r.Lo == r.Hi || r.Lsb >= 0) return r;
+    double lo = r.Lo, hi = r.Hi;
+    for (int k = 0; k < 2; ++k) {
+        if (lo != 0 && std::isfinite(lo)) lo = std::nextafter(lo, -Inf);
+        if (hi != 0 && std::isfinite(hi)) hi = std::nextafter(hi, Inf);
+    }
+    if (r.Lo >= image_lo) lo = std::max(lo, image_lo);
+    if (r.Hi <= image_hi) hi = std::min(hi, image_hi);
+    return {lo, hi, r.Lsb};
 }
 
 Interval Rounded(double (*f)(double), const Interval &x, int lsb) {
@@ -244,7 +284,10 @@ Interval Equality(const Interval &x, const Interval &y, bool eq) {
 } // namespace
 
 Interval::Interval(double a, double b, int bits) : Lsb(bits == INT_MIN ? DefaultLsb : bits) {
-    if (std::isnan(a) || std::isnan(b)) {
+    if (a == 0.0 && b == 0.0) {
+        Lo = Hi = 0.0;
+        Lsb = 0;
+    } else if (std::isnan(a) || std::isnan(b)) {
         Lo = Hi = std::numeric_limits<double>::quiet_NaN();
     } else {
         Lo = std::min(a, b);
@@ -270,6 +313,13 @@ Interval Intersection(const Interval &i, const Interval &j) {
     return {l, h, std::min(i.Lsb, j.Lsb)};
 }
 
+Interval::Interval(double v) : Lo(v), Hi(v), Lsb(0) {
+    // Use the resolution that represents v exactly.
+    if (!std::isfinite(v)) return;
+    double whole;
+    for (double y = v; std::modf(y, &whole) != 0.0; y *= 2.0) --Lsb;
+}
+
 Interval Singleton(double x) {
     if (x == 0) return {0, 0, 0};
     return {x, x, WrapAdd(ToInt(std::floor(std::log2(std::abs(x)))), -32)};
@@ -289,6 +339,7 @@ Interval Slider(const Interval &lo, const Interval &hi, const Interval &step) {
 
 Interval IntCast(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
+    if (x.Lo < double(INT_MIN) || x.Hi > double(INT_MAX)) return {double(INT_MIN), double(INT_MAX), 0};
     return {double(SaturatedIntCast(x.Lo)), double(SaturatedIntCast(x.Hi)), 0};
 }
 
@@ -299,10 +350,7 @@ Interval Add(const Interval &x, const Interval &y) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
     const int lsb = std::min(x.Lsb, y.Lsb);
     if (x.Lsb >= 0 && y.Lsb >= 0) {
-        const double lo = x.Lo + y.Lo, hi = x.Hi + y.Hi;
-        constexpr double Min = double(INT_MIN), Max = double(INT_MAX);
-        if (lo <= Min - 1 && hi >= Min) return {Min, Max, lsb};
-        if (lo <= Max && hi >= Max + 1) return {Min, Max, lsb};
+        if (CrossesIntRange(x.Lo + y.Lo, x.Hi + y.Hi)) return {double(INT_MIN), double(INT_MAX), lsb};
         return {double(WrapAdd(ToInt(x.Lo), ToInt(y.Lo))), double(WrapAdd(ToInt(x.Hi), ToInt(y.Hi))), lsb};
     }
     return {x.Lo + y.Lo, x.Hi + y.Hi, lsb};
@@ -310,7 +358,13 @@ Interval Add(const Interval &x, const Interval &y) {
 
 Interval Sub(const Interval &x, const Interval &y) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
-    return {x.Lo - y.Hi, x.Hi - y.Lo, std::min(x.Lsb, y.Lsb)};
+    const int lsb = std::min(x.Lsb, y.Lsb);
+    const double lo = x.Lo - y.Hi, hi = x.Hi - y.Lo;
+    if (x.Lsb >= 0 && y.Lsb >= 0) {
+        if (CrossesIntRange(lo, hi)) return {double(INT_MIN), double(INT_MAX), lsb};
+        return {double(WrapAdd(ToInt(x.Lo), -ToInt(y.Hi))), double(WrapAdd(ToInt(x.Hi), -ToInt(y.Lo))), lsb};
+    }
+    return {lo, hi, lsb};
 }
 
 Interval Mul(const Interval &x, const Interval &y) {
@@ -337,15 +391,28 @@ Interval Inv(const Interval &x) {
 Interval Div(const Interval &x, const Interval &y) { return Mul(x, Inv(y)); }
 Interval Neg(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
+    if (x.Lsb >= 0) {
+        if (CrossesIntRange(-x.Hi, -x.Lo)) return {double(INT_MIN), double(INT_MAX), x.Lsb};
+        return {double(WrapAdd(0, -ToInt(x.Hi))), double(WrapAdd(0, -ToInt(x.Lo))), x.Lsb};
+    }
     return {-x.Hi, -x.Lo, x.Lsb};
 }
 
 Interval Mod(const Interval &x, const Interval &y) {
+    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
+    if (x.Lsb >= 0 && y.Lsb >= 0) {
+        const double m = std::max(std::fabs(y.Lo), std::fabs(y.Hi));
+        if (m == 0) return Interval::Empty();
+        const double smallest = y.Lo > 0 ? y.Lo : (y.Hi < 0 ? -y.Hi : 1.0);
+        if (x.Lo > -smallest && x.Hi < smallest) return x;
+        return {x.Lo >= 0 ? 0.0 : std::max(x.Lo, -(m - 1)), x.Hi <= 0 ? 0.0 : std::min(x.Hi, m - 1), std::min(x.Lsb, y.Lsb)};
+    }
+    const auto flip = [](const Interval &i) { return Interval{-i.Hi, -i.Lo, i.Lsb}; };
     const auto [xn, xp] = Split(x, false);
     const auto [yn, yp] = Split(y, true);
-    const Interval xnyn = Neg(PositiveFMod(Neg(xn), Neg(yn)));
-    const Interval xnyp = Neg(PositiveFMod(Neg(xn), yp));
-    const Interval xpyn = PositiveFMod(xp, Neg(yn));
+    const Interval xnyn = flip(PositiveFMod(flip(xn), flip(yn)));
+    const Interval xnyp = flip(PositiveFMod(flip(xn), yp));
+    const Interval xpyn = PositiveFMod(xp, flip(yn));
     const Interval xpyp = PositiveFMod(xp, yp);
     Interval bb = Reunion(
         Reunion(Singleton(std::fmod(x.Hi, y.Hi)), Singleton(std::fmod(x.Lo, y.Hi))), Reunion(Singleton(std::fmod(x.Hi, y.Lo)), Singleton(std::fmod(x.Lo, y.Lo)))
@@ -396,22 +463,30 @@ Interval Xor(const Interval &x, const Interval &y) {
 Interval Lsh(const Interval &x, const Interval &k) {
     if (x.IsEmpty() || k.IsEmpty()) return Interval::Empty();
     const Interval z = Mul(x, Interval{std::pow(2, k.Lo), std::pow(2, k.Hi)});
-    return {z.Lo, z.Hi, WrapAdd(x.Lsb, ToInt(k.Lo))};
+    const int lsb = WrapAdd(x.Lsb, ToInt(k.Lo));
+    if (x.Lsb >= 0 && (z.Lo < double(INT_MIN) || z.Hi > double(INT_MAX))) return {double(INT_MIN), double(INT_MAX), lsb};
+    return {z.Lo, z.Hi, lsb};
 }
 
-Interval Rsh(const Interval &x, const Interval &k) {
+Interval ARsh(const Interval &x, const Interval &k) {
     if (x.IsEmpty() || k.IsEmpty()) return Interval::Empty();
     const Interval z = Mul(x, Interval{std::pow(2, -k.Hi), std::pow(2, -k.Lo)});
     return {z.Lo, z.Hi, WrapAdd(x.Lsb, -ToInt(k.Hi))};
 }
 
+// A logical shift of a negative value reinterprets its bits as unsigned.
+Interval LRsh(const Interval &x, const Interval &k) {
+    if (x.IsEmpty() || k.IsEmpty()) return Interval::Empty();
+    if (x.Lo >= 0) return ARsh(x, k);
+    if (k.Lo < 1) return {double(INT_MIN), double(INT_MAX), 0};
+    return {0, std::min(double(INT_MAX), std::pow(2.0, 32.0 - k.Lo) - 1), 0};
+}
+
 Interval Abs(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     if (x.Lo >= 0) return x;
-    if (x.Lsb >= 0 && x.Lo <= double(INT_MIN)) {
-        const double lo = x.Hi >= 0 ? 0 : std::min(std::abs(x.Hi), double(INT_MAX));
-        return {lo, double(INT_MAX), x.Lsb};
-    }
+    // abs(INT_MIN) wraps to INT_MIN, so the result spans the whole int32 range.
+    if (x.Lsb >= 0 && x.Lo <= double(INT_MIN)) return {double(INT_MIN), double(INT_MAX), x.Lsb};
     if (x.Hi <= 0) return {-x.Hi, -x.Lo, x.Lsb};
     return {0, std::max(std::abs(x.Lo), std::abs(x.Hi)), x.Lsb};
 }
@@ -439,7 +514,7 @@ Interval Sqrt(const Interval &x) {
     return {std::sqrt(i.Lo), std::sqrt(i.Hi), precision};
 }
 
-Interval Exp(const Interval &x) {
+static Interval ExpBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const double delta = std::exp(std::pow(2, x.Lsb)) - 1;
     const int p1 = Taylor(x.Lo * std::numbers::log2e);
@@ -447,7 +522,7 @@ Interval Exp(const Interval &x) {
     return {std::exp(x.Lo), std::exp(x.Hi), WrapAdd(p1, p2)};
 }
 
-Interval Log(const Interval &x) {
+static Interval LogBounds(const Interval &x) {
     const Interval i = Intersection(x, Interval{0, Inf, 0});
     if (i.IsEmpty()) return Interval::Empty();
     const int precision = Precision(std::log, i.Hi, -std::pow(2, i.Lsb), Taylor(i.Lsb - std::log2(std::abs(i.Hi))));
@@ -455,7 +530,7 @@ Interval Log(const Interval &x) {
 }
 
 // Derive precision from the unclamped upper bound.
-Interval Log10(const Interval &x) {
+static Interval Log10Bounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const int precision = Precision(std::log10, x.Hi, -std::pow(2, x.Lsb), Taylor(x.Lsb - std::log2(std::abs(x.Hi)) - std::log2(std::numbers::ln10)));
     const Interval i = Intersection(Interval{0, Inf}, x);
@@ -463,28 +538,20 @@ Interval Log10(const Interval &x) {
     return {std::log10(i.Lo), std::log10(i.Hi), precision};
 }
 
-Interval Pow(const Interval &x, const Interval &y) {
+static Interval PowBounds(const Interval &x, const Interval &y) {
+    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
+    if (x.Lsb >= 0 && y.Lsb >= 0) return IntervalIPow(x, y);
     Interval z = Interval::Empty();
     const Interval xp = Intersection(x, Interval{std::nexttoward(0.0, 1.0), Inf, 0});
     const Interval xn = Intersection(x, Interval{-Inf, std::nexttoward(0.0, -1.0), 0});
     if (y.HasZero()) z = Reunion(z, Interval(1, 1, 0));
     if (x.HasZero()) z = Reunion(z, Interval(0, 0, 0));
     if (!xp.IsEmpty()) z = Reunion(z, Exp(Mul(y, Log(xp))));
-    if (!xn.IsEmpty()) {
-        const int y0 = std::max(0, SaturatedIntCast(y.Lo));
-        const int y1 = std::max(0, SaturatedIntCast(y.Hi));
-        Interval w = IPow(xn, y0);
-        if (y1 > y0) {
-            w = Reunion(w, IPow(xn, y0 + 1));
-            w = Reunion(w, IPow(xn, y1 - 1));
-            w = Reunion(w, IPow(xn, y1));
-        }
-        z = Reunion(z, w);
-    }
+    if (!xn.IsEmpty()) z = Reunion(z, IntervalIPow(xn, y));
     return z;
 }
 
-Interval Sin(const Interval &x) {
+static Interval SinBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const int wide = Precision(std::sin, 0.5, std::pow(2, x.Lsb), WrapAdd(Twice(x.Lsb), -1));
     if (x.Size() >= 2 * M_PI) return {-1, 1, wide};
@@ -511,7 +578,7 @@ Interval Sin(const Interval &x) {
     };
 }
 
-Interval Cos(const Interval &x) {
+static Interval CosBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const int wide = Precision(std::cos, 0, std::pow(2, x.Lsb), WrapAdd(Twice(x.Lsb), -1));
     if (x.Size() >= 2 * M_PI) return {-1, 1, wide};
@@ -533,7 +600,7 @@ Interval Cos(const Interval &x) {
     return {lo, hi, Precision(std::cos, v, std::pow(2, x.Lsb), v != 0 ? WrapAdd(x.Lsb, Taylor(std::log2(std::abs(std::sin(v))))) : WrapAdd(Twice(x.Lsb), -1))};
 }
 
-Interval Tan(const Interval &x) {
+static Interval TanBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     if (x.Size() >= M_PI) return {-Inf, Inf, Precision(std::tan, 0, std::pow(2, x.Lsb), x.Lsb)};
     const Interval i(std::fmod(x.Lo, M_PI), std::fmod(x.Lo, M_PI) + x.Size(), x.Lsb);
@@ -550,7 +617,7 @@ Interval Tan(const Interval &x) {
     return {std::min(std::tan(i.Lo), std::tan(i.Hi)), std::max(std::tan(i.Lo), std::tan(i.Hi)), precision};
 }
 
-Interval Asin(const Interval &x) {
+static Interval AsinBounds(const Interval &x) {
     const Interval i = Intersection(Interval{-1, 1, 0}, x);
     if (i.IsEmpty()) return Interval::Empty();
     const auto [v, sign] = NearZero(i);
@@ -558,7 +625,7 @@ Interval Asin(const Interval &x) {
     return {std::asin(i.Lo), std::asin(i.Hi), precision};
 }
 
-Interval Acos(const Interval &x) {
+static Interval AcosBounds(const Interval &x) {
     const Interval i = Intersection(Interval{-1, 1, 0}, x);
     if (i.IsEmpty()) return Interval::Empty();
     const auto [v, sign] = NearZero(i);
@@ -566,12 +633,12 @@ Interval Acos(const Interval &x) {
     return {std::acos(i.Hi), std::acos(i.Lo), precision};
 }
 
-Interval Atan(const Interval &x) {
+static Interval AtanBounds(const Interval &x) {
     const double v = MaxValAbs(x);
     return Increasing(std::atan, x, Taylor(x.Lsb - std::log2(1 + v * v)));
 }
 
-Interval Atan2(const Interval &y, const Interval &x) {
+static Interval Atan2Bounds(const Interval &y, const Interval &x) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
     double lo = -M_PI, hi = M_PI;
     if (y.Lo <= 0 && x.HasZero()) {
@@ -602,14 +669,14 @@ Interval Atan2(const Interval &y, const Interval &x) {
     return {lo, hi, precision};
 }
 
-Interval Sinh(const Interval &x) {
+static Interval SinhBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const auto [v, sign] = NearZero(x);
     const int precision = Precision(std::sinh, v, sign * std::pow(2, x.Lsb), Taylor(x.Lsb + std::log2(std::cosh(v))));
     return {std::sinh(x.Lo), std::sinh(x.Hi), precision};
 }
 
-Interval Cosh(const Interval &x) {
+static Interval CoshBounds(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     if (x.HasZero()) return {1, std::max(std::cosh(x.Lo), std::cosh(x.Hi)), Precision(std::cosh, 0, std::pow(2, x.Lsb), WrapAdd(Twice(x.Lsb), -1))};
     double v = 0;
@@ -624,24 +691,24 @@ Interval Cosh(const Interval &x) {
     return {std::min(std::cosh(x.Lo), std::cosh(x.Hi)), std::max(std::cosh(x.Lo), std::cosh(x.Hi)), precision};
 }
 
-Interval Tanh(const Interval &x) {
+static Interval TanhBounds(const Interval &x) {
     const double v = MaxValAbs(x);
     return Increasing(std::tanh, x, Taylor(x.Lsb - 2.0 * std::log2(std::cosh(v))));
 }
 
-Interval Asinh(const Interval &x) {
+static Interval AsinhBounds(const Interval &x) {
     const double v = MaxValAbs(x);
     return Increasing(std::asinh, x, Taylor(x.Lsb - std::log2(1 + v * v) / 2));
 }
 
-Interval Acosh(const Interval &x) {
+static Interval AcoshBounds(const Interval &x) {
     const Interval i = Intersection(Interval{1, Inf}, x); // preserve default lsb
     if (i.IsEmpty()) return Interval::Empty();
     const int precision = Precision(std::acosh, x.Hi, -std::pow(2, x.Lsb), Taylor(x.Lsb - std::log2(x.Hi * x.Hi - 1) / 2));
     return {std::acosh(i.Lo), std::acosh(i.Hi), precision};
 }
 
-Interval Atanh(const Interval &x) {
+static Interval AtanhBounds(const Interval &x) {
     const Interval i = Intersection(Interval{std::nexttoward(-1, 0), std::nexttoward(1, 0), 0}, x);
     if (i.IsEmpty()) return Interval::Empty();
     const double v = MinValAbs(x);
@@ -650,7 +717,34 @@ Interval Atanh(const Interval &x) {
     return {std::atanh(i.Lo), std::atanh(i.Hi), precision};
 }
 
-Interval Remainder(const Interval &) { return {}; }
+Interval Remainder(const Interval &x, const Interval &y) {
+    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
+    const double m = std::max(std::fabs(y.Lo), std::fabs(y.Hi));
+    if (m == 0) return Interval::Empty();
+    const double smallest = y.Lo > 0 ? y.Lo : (y.Hi < 0 ? -y.Hi : 0.0);
+    const double magnitude = std::max(std::fabs(x.Lo), std::fabs(x.Hi));
+    if (smallest > 0 && magnitude < smallest / 2) return x;
+    const double b = std::min(magnitude, m / 2);
+    return {-b, b, std::min(x.Lsb, y.Lsb)};
+}
+
+Interval Acos(const Interval &x) { return LibmBounds(AcosBounds(x), 0, std::numbers::pi); }
+Interval Acosh(const Interval &x) { return LibmBounds(AcoshBounds(x), 0, Inf); }
+Interval Asin(const Interval &x) { return LibmBounds(AsinBounds(x), -Inf, Inf); }
+Interval Asinh(const Interval &x) { return LibmBounds(AsinhBounds(x), -Inf, Inf); }
+Interval Atan(const Interval &x) { return LibmBounds(AtanBounds(x), -Inf, Inf); }
+Interval Atan2(const Interval &y, const Interval &x) { return LibmBounds(Atan2Bounds(y, x), -Inf, Inf); }
+Interval Atanh(const Interval &x) { return LibmBounds(AtanhBounds(x), -Inf, Inf); }
+Interval Cos(const Interval &x) { return LibmBounds(CosBounds(x), -1, 1); }
+Interval Cosh(const Interval &x) { return LibmBounds(CoshBounds(x), 1, Inf); }
+Interval Exp(const Interval &x) { return LibmBounds(ExpBounds(x), 0, Inf); }
+Interval Log(const Interval &x) { return LibmBounds(LogBounds(x), -Inf, Inf); }
+Interval Log10(const Interval &x) { return LibmBounds(Log10Bounds(x), -Inf, Inf); }
+Interval Pow(const Interval &x, const Interval &y) { return LibmBounds(PowBounds(x, y), -Inf, Inf); }
+Interval Sin(const Interval &x) { return LibmBounds(SinBounds(x), -1, 1); }
+Interval Sinh(const Interval &x) { return LibmBounds(SinhBounds(x), -Inf, Inf); }
+Interval Tan(const Interval &x) { return LibmBounds(TanBounds(x), -Inf, Inf); }
+Interval Tanh(const Interval &x) { return LibmBounds(TanhBounds(x), -1, 1); }
 
 } // namespace ivl
 } // namespace faustlens

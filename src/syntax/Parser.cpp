@@ -797,9 +797,11 @@ struct Parser {
     }
 
     Built SignedLiteral(uint32_t begin, Tok next) {
+        const char sign = At(Tok::Sub) ? '-' : '+';
         Bump();
         const uint32_t end = End();
-        const StrId lex = Terms.InternStr(Src.substr(begin, end - begin));
+        // The lexeme is the sign and the digits, without the whitespace and comments between them.
+        const StrId lex = Terms.InternStr(sign + std::string(Src.substr(Begin(), end - Begin())));
         Bump();
         return Leaf(next == Tok::Int ? Kind::Int : Kind::Real, lex, begin, end);
     }

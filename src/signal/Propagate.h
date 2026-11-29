@@ -31,6 +31,10 @@ struct Propagator {
     std::vector<Diagnostic> Diags;
     MathBindings Math{MathBindings::LateBound};
     uint64_t RequiredMath{0};
+    // Propagate as the reference does when it evaluates a constant: an unbound slot is an input,
+    // and a group member that does not read its group is output without a projection.
+    // Otherwise an unbound slot is an error and every member is output as a projection.
+    bool Constants = false;
 
     // Scope each symbolic slot binding to its body.
     std::vector<std::pair<BoxId, SigId>> Slots;

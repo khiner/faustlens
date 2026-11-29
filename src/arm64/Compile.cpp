@@ -1174,6 +1174,8 @@ struct Emit {
         if (args.size() > 1) Real(args[1], 1);
         CallRegisters(true);
         Invoke(Binding::Math, uint32_t(form));
+        // An integer power is rounded to nearest, so an inexact libm result is not truncated to one less.
+        if (form == Ext::Pow && i.Nature == Nature::Int) Word(0x1e674000); // frintx d0, d0
         Result(i, false, 0);
     }
     void Foreign(const Instr &i, std::span<const Reg> args) {

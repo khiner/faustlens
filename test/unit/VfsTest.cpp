@@ -34,7 +34,7 @@ struct TempDir {
 TEST_CASE("the embedded standard library is path-keyed and recursive") {
     const auto entries = EmbeddedStdlib();
     // Include libraries imported by subdirectory path.
-    CHECK(entries.size() == 56);
+    CHECK(entries.size() == 58);
 
     Vfs const vfs;
     for (const char *spec : {"stdfaust.lib", "maths.lib", "dx7/operator.lib", "old/music.lib"}) {
@@ -45,6 +45,14 @@ TEST_CASE("the embedded standard library is path-keyed and recursive") {
         CHECK(!r->Text.empty());
     }
     CHECK(!vfs.Resolve("no/such.lib", "").has_value());
+
+    // The reference installs old/ and dx7/ beside the other libraries.
+    for (const auto &[bare, path] : {std::pair{"music.lib", "old/music.lib"}, std::pair{"pitchenv.lib", "dx7/pitchenv.lib"}}) {
+        CAPTURE(bare);
+        const auto r = vfs.Resolve(bare, "");
+        REQUIRE(r.has_value());
+        CHECK(r->Text == vfs.Resolve(path, "")->Text);
+    }
 
     CHECK(std::string_view(EmbeddedStdlibSha()).size() == 40);
 }

@@ -6,7 +6,7 @@ using namespace faustlens::test;
 
 TEST_CASE("reference diagrams preserve metadata and channel counts") {
     const auto paths = DspPaths();
-    REQUIRE(paths.size() == 94);
+    REQUIRE(paths.size() == 101);
     for (const auto &path : paths) {
         INFO(path.string());
         const auto box = OracleDir() / (path.stem().string() + ".box");
