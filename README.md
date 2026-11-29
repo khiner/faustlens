@@ -146,6 +146,9 @@ test/conformance/regenerate_oracle.sh all
 test/conformance/regenerate_oracle.sh compare
 ```
 
+CI builds the reference compiler, generates the oracle and runs `ctest` on macOS ARM64 for every push to `main` and every pull request.
+It caches the oracle by reference compiler revision.
+
 ## Benchmarks and acceptance budgets
 
 Build the [reference compiler](#reference-compiler), then run:

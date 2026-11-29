@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test on macOS ARM64
+    runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      CC: /opt/homebrew/opt/llvm/bin/clang
+      CXX: /opt/homebrew/opt/llvm/bin/clang++
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Checkout faustlibraries
+        run: git -C lib/faust submodule update --init --depth 1 libraries
+
+      - name: Install build tools
+        run: brew install llvm ninja
+
+      - name: Identify the reference compiler
+        id: reference
+        run: echo "sha=$(git -C lib/faust rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The oracle depends on the pinned reference compiler and on the files that generate it.
+      - name: Restore the reference oracle
+        id: oracle
+        uses: actions/cache/restore@v4
+        with:
+          path: build/oracle
+          key: oracle-${{ runner.os }}-${{ runner.arch }}-${{ steps.reference.outputs.sha }}-${{ hashFiles('test/conformance/regenerate_oracle.sh', 'test/conformance/examples_arch.cpp') }}
+
+      - name: Build the reference compiler
+        if: steps.oracle.outputs.cache-hit != 'true'
+        working-directory: lib/faust/build
+        run: |
+          cmake -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+              -C backends/regular.cmake -DFIR_BACKEND=COMPILER -B faustdir -G Ninja .
+          ninja -C faustdir faust
+
+      - name: Generate the reference oracle
+        if: steps.oracle.outputs.cache-hit != 'true'
+        run: |
+          test/conformance/regenerate_oracle.sh all
+          # The tests read the dumps, verdicts and responses, not the generated C++ and its binaries.
+          rm -rf build/oracle/cpp build/oracle/examples/cpp
+          count() { find "$1" -maxdepth 1 -name "$2" | wc -l | tr -d ' '; }
+          for dump in '*.box' '*.type' '*.fir'; do [ "$(count build/oracle "$dump")" = 101 ]; done
+          [ "$(count build/oracle/ir '*.ir')" = 101 ]
+          [ $(( $(count build/oracle/examples '*.accepted') + $(count build/oracle/examples '*.rejected') )) = 272 ]
+
+      # Save a complete oracle before the tests run, so a failing test does not regenerate it on the next run.
+      - name: Save the reference oracle
+        if: steps.oracle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/oracle
+          key: ${{ steps.oracle.outputs.cache-primary-key }}
+
+      - name: Build
+        run: |
+          cmake -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -S . -B build -G Ninja
+          cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 7200
