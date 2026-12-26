@@ -1,13 +1,18 @@
 #pragma once
 
+#include "eval/Eval.h"
 #include "syntax/Edit.h"
 
-namespace faustlens {
-struct Session;
-struct FileView;
+#include <expected>
+#include <string>
 
-// Return one rewrite for preview or materialization, preserving comments when spliced.
+namespace faustlens {
+
+// Return the environment that a place in a file is evaluated in, with symbolic parameters.
+std::expected<EnvId, const char *> ContextAt(Evaluator &, const ParsedFile &, RefId);
+
+// Return one rewrite of a file for preview or materialization, preserving comments when spliced.
 // Evaluates only what the selected expression needs, independently of any compile.
-Edit Expand(Session &, const FileView &, RefId);
+Edit Expand(Session &, const std::string &path, RefId);
 
 } // namespace faustlens

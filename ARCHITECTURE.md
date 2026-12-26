@@ -80,8 +80,9 @@ All retained regions are collected before comment processing so relocated and co
 - Comments in replaced gaps are re-emitted once, except where explicit copying duplicates their containing fragment.
 - Adjacent fragments receive spacing when concatenation would change token boundaries, such as `3` followed by `.name`.
 
-For `a : b` to `a : x : b`, links retain `a` and `b`, and the printer emits `x` and the new composition punctuation.
-Only the gap between retained stages changes.
+An operator that already follows an operand keeps its source text, including its line breaks and comments.
+A new operator copies the spacing of the nearest one like it, so an inserted stage is laid out like its neighbours.
+For `a : b` to `a : x : b`, links retain `a`, `:` and `b`, and the splice only inserts `x :`.
 
 ### Parsing and printing
 
@@ -136,15 +137,14 @@ Imported definitions merge into file environments; component and library targets
 An import cycle is an error.
 Evaluation cycles are detected independently by in-flight memo keys and a depth bound.
 
-### Snapshots and lifetimes
+### Sessions, threads and lifetimes
 
 A Session requires external synchronization.
-Its term pool is append-only for its lifetime, and every graph and snapshot made from it refers to those terms.
+Its term pool is append-only for its lifetime, and every graph made from it refers to those terms.
 A Graph must not outlive its Session.
-Published snapshots own file text, refs, tokens, and diagnostics independently of subsequent edits.
-Consumers retain syntax pools for terms referenced by their snapshots.
-Structural edits require buffer bytes matching the snapshot.
-Materialization evaluates only the selected expression, and refuses when the snapshot's text is no longer current.
+Parsing is deterministic, so two sessions that hold the same text number its refs identically.
+A consumer can parse the text it edits in one session, compile it in another on a different thread, and exchange refs, source text and edit scripts instead of terms.
+Expansion evaluates only the selected expression.
 
 Parsing and evaluation recurse to fixed depth limits.
 `CompileThread` provides the 64 MB stack that they need; a secondary thread's default of 512 KB overflows on some of the physical-modeling examples.
@@ -257,7 +257,7 @@ The consumer owns publication, crossfading, and instance retirement.
 `faustlens_native` binds and publishes ARM64 artifacts and creates instances sharing executable code.
 `faustlens_interp` executes Plan instructions directly.
 `faustlens_migrate` provides optional DSP state transfer.
-`faustlens_lens` provides source snapshots, origin queries, printing, splicing, structural edits, and scope-aware materialization.
+`faustlens_lens` provides source and origin queries, printing, splicing, structural edits, and scope-aware materialization.
 Standalone native builds include the compiler and shared runtime and require only the embedded Faust libraries as third-party source data.
 
 ## Consumers
@@ -267,6 +267,8 @@ It translates user commands into FaustLens edits and applies their source replac
 [AudioGraphEstimation](../AudioGraphEstimation/README.md) owns objectives, fitting, prediction assessment, and topology search policy.
 Both consumers use the same pinned compiler and runtime.
 
+`DefinitionOf` and `Inside` find where the source writes what an expression stands for, through scopes, imports, libraries and components.
+They resolve names by position and never evaluate, so a consumer can show and edit a definition while the program does not compile.
 `ControlOrigins` returns the expression that declared each control that the program keeps.
 The consumer chooses which matching file to display.
 
@@ -299,6 +301,7 @@ Tests require every corpus program to compile and compare numerical results inde
 Focused probes cover conversion, remainder, shifts, composition, routing, and index clamping.
 
 Source-editing properties check token coverage, print/parse consistency, identity splices, retained correspondence, and bounded full-program reparsing.
+Every name in the corpus and the libraries must lead to the definition that evaluation uses.
 Additional tests compare compiles in an edited session with fresh ones, types inferred across passes with types inferred at once, DSP state transfer, and native publication lifetimes.
 The session comparison edits the program, an imported file, a library, and a component, and covers errors, their positions, and metadata.
 FaustEditor tests audio continuity, widget history, and application publication.
@@ -315,7 +318,7 @@ Build and oracle commands are in [README.md](README.md).
 | src/signal | Signal graphs, analysis, normalization, Plan, and UI descriptors |
 | src/arm64 | Native code generation and artifact serialization |
 | src/runtime | Native publication, interpreter, shared state, DSP state transfer, foreign symbols, and soundfiles |
-| src/query | Source snapshots and the expressions that declare controls |
+| src/query | Source positions of terms, definitions of names, and the expressions that declare controls |
 | test | Unit, property, and reference-conformance checks |
 | lib | Pinned dependency submodules |
 

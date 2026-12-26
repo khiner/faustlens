@@ -1,3 +1,4 @@
+#include "conformance/BoxCompare.h"
 #include "syntax/Lexer.h"
 #include "syntax/Parser.h"
 #include "syntax/Printer.h"
@@ -5,6 +6,7 @@
 
 #include "doctest.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -76,29 +78,14 @@ TEST_CASE("listing attributes normalize on a reprint") {
 }
 
 TEST_CASE("both notice spellings are accepted") {
-    Terms t;
-    CHECK(Parse(t, "<mdoc><notice/></mdoc>").Diags.empty());
-    CHECK(Parse(t, "<mdoc><notice /></mdoc>").Diags.empty());
+    CHECK(Accepts("<mdoc><notice/></mdoc>"));
+    CHECK(Accepts("<mdoc><notice /></mdoc>"));
 }
 
-TEST_CASE("an unterminated mdoc block is diagnosed") {
+TEST_CASE("an unterminated block and an unknown listing attribute are diagnosed") {
     Terms t;
-    const ParseResult r = Parse(t, "<mdoc>prose with no close");
-    bool found = false;
-    for (const Diagnostic &d : r.Diags) found |= d.Code == Code::SynUnterminatedMdoc;
-    CHECK(found);
-}
-
-TEST_CASE("mdoc round-trips") {
-    Terms t;
-    const std::string src = "<mdoc>text <equation>a+b</equation> tail</mdoc>\nprocess = 1;";
-    const ParseResult a = Parse(t, src);
-    REQUIRE(a.Diags.empty());
-    const std::string printed = PrintTerm(t, a.Root);
-    CAPTURE(printed);
-    const ParseResult b = Parse(t, printed);
-    REQUIRE(b.Diags.empty());
-    CHECK(a.Root == b.Root);
+    CHECK(Raised(Parse(t, "<mdoc>prose with no close").Diags, Code::SynUnterminatedMdoc));
+    CHECK(Raised(Parse(t, "<mdoc><listing colour=\"true\" /></mdoc>").Diags, Code::SynBadListingAttribute));
 }
 
 TEST_CASE("the mode stack returns to prose after every pushing tag") {
@@ -121,7 +108,7 @@ TEST_CASE("the mode stack returns to prose after every pushing tag") {
 
 TEST_CASE("an equation holds a whole level-1 expression") {
     CheckPutGet("<mdoc><equation>a,b : c with { c = 1; }</equation></mdoc>");
-    CheckPutGet("<mdoc><diagram>par(i, 4, i)</diagram></mdoc>");
+    CheckPutGet("<mdoc>text <diagram>par(i, 4, i)</diagram> tail</mdoc>\nprocess = 1;");
     Terms t;
     const ParseResult r = Parse(t, "<mdoc><equation>a with { a = 1; }</equation></mdoc>");
     REQUIRE(r.Diags.empty());
@@ -133,10 +120,7 @@ TEST_CASE("prose is one token per maximal run, and `<` in it is ordinary text") 
     const std::string src = "<mdoc>a < b and a <= b, but not <equation>x</equation></mdoc>";
     CheckTiling(src);
     const LexResult lex = Lex(src);
-    size_t prose_tokens = 0;
-    for (const Token &tok : lex.Tokens)
-        if (tok.Kind == Tok::DocChar) ++prose_tokens;
-    CHECK(prose_tokens == 1);
+    CHECK(std::ranges::count(lex.Tokens, Tok::DocChar, &Token::Kind) == 1);
     CheckPutGet(src);
 }
 
@@ -167,20 +151,10 @@ TEST_CASE("characters between listing attributes are skipped") {
              "<mdoc><listing // />\n</mdoc>",
          }) {
         CAPTURE(src);
-        Terms t;
-        CHECK(Parse(t, src).Diags.empty());
+        CHECK(Accepts(src));
         CheckTiling(src);
     }
-    Terms t;
-    CHECK(!Parse(t, "<mdoc><listing mdo ctags=\"true\" /></mdoc>").Diags.empty());
-}
-
-TEST_CASE("an unknown listing attribute is diagnosed, not consumed silently") {
-    Terms t;
-    const ParseResult r = Parse(t, "<mdoc><listing colour=\"true\" /></mdoc>");
-    bool found = false;
-    for (const Diagnostic &d : r.Diags) found |= d.Code == Code::SynBadListingAttribute;
-    CHECK(found);
+    CHECK_FALSE(Accepts("<mdoc><listing mdo ctags=\"true\" /></mdoc>"));
 }
 
 TEST_CASE("`<mdoc>` beats the fstring rule, and `<math.h>` is unaffected") {
@@ -191,8 +165,6 @@ TEST_CASE("`<mdoc>` beats the fstring rule, and `<math.h>` is unaffected") {
     const LexResult b = Lex("<math.h>");
     REQUIRE(b.Tokens.size() >= 1);
     CHECK(b.Tokens[0].Kind == Tok::FString);
-    Terms t;
-    CHECK(Parse(t, "process = fconstant(int x, <math.h>);").Diags.empty());
 }
 
 TEST_CASE("an mdoc block sits among ordinary statements and keeps its place") {

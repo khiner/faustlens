@@ -1,15 +1,16 @@
 #pragma once
 
-#include "Flat.h"
+#include "Arena.h"
 #include "syntax/Token.h"
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
@@ -21,27 +22,18 @@ using RefId = uint32_t;
 inline constexpr ValueId NoTerm = 0xFFFFFFFFu;
 inline constexpr RefId NoRef = 0xFFFFFFFFu;
 
-// Use deque storage to preserve the map's string_view keys.
+// Use deque storage so that text stays in place as the pool grows.
 struct StringPool {
     std::deque<std::string> Strings;
-    std::unordered_map<std::string_view, uint32_t> Ids;
-
-    StringPool() = default;
-    StringPool(const StringPool &other) : Strings(other.Strings) {
-        for (uint32_t i = 0; i < Strings.size(); ++i) Ids.emplace(Strings[i], i);
-    }
-    StringPool &operator=(const StringPool &other) {
-        if (this != &other) *this = StringPool(other);
-        return *this;
-    }
-    StringPool(StringPool &&) = default;
-    StringPool &operator=(StringPool &&) = default;
+    HashIndex Index;
 
     uint32_t Intern(std::string_view s) {
-        if (const auto it = Ids.find(s); it != Ids.end()) return it->second;
+        const uint64_t hash = std::hash<std::string_view>{}(s);
+        const uint32_t known = Index.Find(hash, [&](uint32_t i) { return Strings[i] == s; });
+        if (known != HashIndex::None) return known;
         const auto id = uint32_t(Strings.size());
         Strings.emplace_back(s);
-        Ids.emplace(std::string_view(Strings.back()), id);
+        Index.Insert(hash, id);
         return id;
     }
     std::string_view At(uint32_t id) const { return Strings[id]; }
@@ -124,32 +116,27 @@ constexpr uint64_t KindMask(std::initializer_list<Kind> ks) {
     return m;
 }
 
-bool HasLexeme(Kind);
-
 enum class MergeSpelling : uint8_t { Colon, Plus }; // `:>` / `+>`
 enum class PowSpelling : uint8_t { Caret, Fun }; // `^` / `pow`
-enum class IterKind : uint8_t { Par, Seq, Sum, Prod };
+enum class IterKind : uint8_t { Seq, Par, Sum, Prod };
 enum class WidgetKind : uint8_t { VSlider, HSlider, NEntry };
 enum class BargraphKind : uint8_t { VBargraph, HBargraph };
 enum class GroupKind : uint8_t { VGroup, HGroup, TGroup };
 enum class FType : uint8_t { Int, Float };
 
-// Store presence and value separately for optional attributes.
-enum ListingBits : uint8_t {
-    LstDependencies = 1 << 0,
-    LstMdoctags = 1 << 1,
-    LstDistributed = 1 << 2,
-    LstDependenciesSet = 1 << 3,
-    LstMdoctagsSet = 1 << 4,
-    LstDistributedSet = 1 << 5,
-};
+// Bits of a listing's form for its attributes, in token order from Tok::LstDependencies.
+constexpr uint8_t ListingValue(int attribute) { return uint8_t(1 << attribute); }
+constexpr uint8_t ListingSet(int attribute) { return uint8_t(8 << attribute); }
 
+// Precisions that a statement applies to, or none for all.
 enum Variant : uint16_t {
     Single = 1,
     Double = 2,
     Quad = 4,
     FixedPoint = 8,
 };
+constexpr Variant VariantOf(Tok precision) { return Variant(1 << (int(precision) - int(Tok::FloatMode))); }
+static_assert(VariantOf(Tok::DoubleMode) == Double && VariantOf(Tok::QuadMode) == Quad && VariantOf(Tok::FixedPointMode) == FixedPoint);
 
 enum class Prim : uint8_t {
     Wire,
@@ -218,48 +205,23 @@ constexpr std::string_view StripQuotes(std::string_view s) {
     return s;
 }
 
-struct TermValue {
-    uint8_t Kind = 0;
-    uint8_t Form = 0; // per-kind discriminant
-    uint16_t Variants = 0; // precision bitmask, 0 for non-statements
-    uint32_t Payload = 0; // per-kind: an interned lexeme, a `Prim` or `Tok` code, or 0
-    uint32_t Children = 0;
-    uint32_t ChildCount = 0;
-};
-static_assert(sizeof(TermValue) == 16);
-
-struct Terms {
+// Interned syntax. Payload is a lexeme, a Prim or Tok code, or 0, and Aux holds the Variants of a statement.
+struct Terms : Arena<Terms, Kind, ValueId> {
     StringPool Strings;
-    std::vector<TermValue> Values;
-    std::vector<uint64_t> Hashes;
-    std::vector<ValueId> ChildPool;
-    HashIndex Index;
 
-    Terms();
+    Terms() { InternStr(""); } // Reserve id zero for the empty lexeme.
+    void Added(ValueId) {}
+
+    ValueId MakePrim(Prim p) { return MakeLeaf(Kind::Prim, uint32_t(p)); }
 
     StrId InternStr(std::string_view s) { return Strings.Intern(s); }
     std::string_view Str(StrId id) const { return Strings.At(id); }
-
-    ValueId Make(Kind, uint8_t form, uint16_t variants, uint32_t payload, std::span<const ValueId> children);
-    ValueId Make(Kind k, std::span<const ValueId> children) { return Make(k, 0, 0, 0, children); }
-    ValueId Make(Kind k, uint8_t form, uint16_t variants, uint32_t payload, std::initializer_list<ValueId> children) {
-        return Make(k, form, variants, payload, std::span<const ValueId>(children.begin(), children.size()));
-    }
-    ValueId Make(Kind k, std::initializer_list<ValueId> children) { return Make(k, 0, 0, 0, std::span<const ValueId>(children.begin(), children.size())); }
-    ValueId MakeLeaf(Kind k, uint32_t payload) { return Make(k, 0, 0, payload, {}); }
-    ValueId MakePrim(Prim p) { return MakeLeaf(Kind::Prim, uint32_t(p)); }
-
-    const TermValue &Get(ValueId id) const { return Values[id]; }
-    Kind KindOf(ValueId id) const { return Kind(Values[id].Kind); }
-    std::span<const ValueId> Children(ValueId id) const {
-        const TermValue &v = Values[id];
-        return {ChildPool.data() + v.Children, v.ChildCount};
-    }
-    ValueId Child(ValueId id, uint32_t i) const { return Children(id)[i]; }
-    // Requires HasLexeme(KindOf(id)).
-    std::string_view Lexeme(ValueId id) const { return Str(Values[id].Payload); }
-    size_t Size() const { return Values.size(); }
+    // Requires a kind whose payload is text.
+    std::string_view Lexeme(ValueId id) const { return Str(Get(id).Payload); }
 };
+
+// Return the parameters of a clause or lambda as a lambda's, or nullopt when one is a pattern or repeats.
+std::optional<std::vector<ValueId>> ParamsOf(Terms &, ValueId function);
 
 struct TermRef {
     ValueId ValueId = NoTerm;
@@ -280,9 +242,10 @@ struct RefTree {
         const TermRef &t = Refs[r];
         return {ChildPool.data() + t.FirstChild, t.ChildCount};
     }
-    RefId Innermost(uint32_t offset) const;
-    // Return containing refs innermost first.
+    // Return the refs around a byte, innermost first.
     std::vector<RefId> Chain(uint32_t offset) const;
+    // Return the refs from the root down to this one, inclusive.
+    std::vector<RefId> PathTo(RefId) const;
 };
 
 } // namespace faustlens

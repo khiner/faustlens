@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <ranges>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,18 +39,12 @@ struct Check {
         --Budget;
         ValueId expected = e.Value;
         std::vector<uint32_t> target_path;
-        for (RefId child = e.Target, parent = L.Parent[child]; parent != NoRef; child = parent, parent = L.Parent[child]) {
-            const ValueId old = L.R.Refs.Refs[parent].ValueId;
-            const TermValue node = L.Terms.Get(old);
-            const auto original = L.Terms.Children(old);
-            std::vector<ValueId> kids(original.begin(), original.end());
+        for (RefId child = e.Target, parent = L.Ed->Parent(child); parent != NoRef; child = parent, parent = L.Ed->Parent(child)) {
             const auto refs = L.R.Refs.Children(parent);
-            for (uint32_t k = 0; k < refs.size(); ++k)
-                if (refs[k] == child) {
-                    kids[k] = expected;
-                    target_path.push_back(k);
-                }
-            expected = L.Terms.Make(L.Terms.KindOf(old), node.Form, node.Variants, node.Payload, kids);
+            target_path.push_back(uint32_t(std::ranges::find(refs, child) - refs.begin()));
+            auto kids = L.Terms.Children(L.Ed->ValueOf(parent)) | std::ranges::to<std::vector>();
+            kids[target_path.back()] = expected;
+            expected = L.Terms.Rebuild(L.Ed->ValueOf(parent), kids);
         }
         const std::string text = ApplyScript(F.Text, script);
         const ParseResult r = Parse(L.Terms, text);
@@ -77,14 +72,6 @@ struct Check {
         return false;
     }
 };
-
-void EntryRefs(const Loaded &l, RefId r, std::vector<RefId> &out) {
-    if (l.Terms.KindOf(l.R.Refs.Refs[r].ValueId) != Kind::Par) {
-        out.push_back(r);
-        return;
-    }
-    for (const RefId c : l.R.Refs.Children(r)) EntryRefs(l, c, out);
-}
 
 bool Decimal(const Loaded &l, RefId r, uint32_t *out) {
     const ValueId v = l.R.Refs.Refs[r].ValueId;
@@ -117,19 +104,20 @@ constexpr Connective Connectives[] = {
 };
 
 // Report at most one failure per file.
-template<class AtRef> Merged SweepRefs(AtRef at) {
+template<class AtRef> Sweep SweepRefs(AtRef at) {
     return SweepFiles([&at](const CorpusFile &f, Loaded &l, Sweep &sw) {
-        EditContext ed(l.Terms, l.R.Refs);
         Check ck{f, l, sw};
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i)
-            if (!at(ck, ed, i)) break;
+            if (!at(ck, *l.Ed, i)) break;
     });
 }
+
+std::string Counts(const Sweep &m, const char *what) { return std::format("{} at {} refs, salvaging {} comments", what, m.A, m.B); }
 
 } // namespace
 
 TEST_CASE("wrap and insert: a new stage leaves every other node's bytes alone") {
-    const Merged m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
+    const Sweep m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
         const ValueId probe = ck.L.Terms.MakeLeaf(Kind::Ident, ck.L.Terms.InternStr("fl_probe"));
         // Cycle connective and side choices across refs.
         const Connective &c = Connectives[i % std::size(Connectives)];
@@ -137,38 +125,36 @@ TEST_CASE("wrap and insert: a new stage leaves every other node's bytes alone") 
         const Edit e = ed.Compose(i, c.Kind, c.Form, side, probe);
         return !e || ck.Run("compose", i, e);
     });
-    Report(m, "compositions");
+    Report(m, Counts(m, "compositions"));
     CHECK(m.A == 426061);
 }
 
 TEST_CASE("delete: removing a stage leaves the other one's bytes alone") {
-    const Merged m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
+    const Sweep m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
         const Edit e = ed.Delete(i);
         // Exclude the deleted stage from retention requirements.
         return !e || ck.Run("delete", i, e, {}, i);
     });
-    Report(m, "deletions");
+    Report(m, Counts(m, "deletions"));
     CHECK(m.A == 240422);
 }
 
 TEST_CASE("retext: a changed literal or label leaves its siblings' bytes alone") {
-    const Merged m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
+    const Sweep m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
         const Kind k = ck.L.Terms.KindOf(ck.L.R.Refs.Refs[i].ValueId);
         const bool number = k == Kind::Int || k == Kind::Real;
         const Edit e = ed.Retext(i, number ? "987654" : "\"fl_probe\"");
         return !e || ck.Run("retext", i, e);
     });
-    Report(m, "retexts");
+    Report(m, Counts(m, "retexts"));
     CHECK(m.A == 120746);
 }
 
 TEST_CASE("rewire: a route's other entries keep their bytes") {
-    const Merged m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
+    const Sweep m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
         const Loaded &l = ck.L;
         if (l.Terms.KindOf(l.R.Refs.Refs[i].ValueId) != Kind::Route) return true;
-        const auto kids = l.R.Refs.Children(i);
-        std::vector<RefId> entries;
-        if (kids.size() > 2) EntryRefs(l, kids[2], entries);
+        const std::vector<RefId> entries = ed.EntryRefs(i);
         const Edit add = ed.Connect(i, 1, 1);
         if (add && !ck.Run("connect", i, add, [&](const EditScript &s) { return LostEntry(l, ck.F.Text, i, {}, s); })) return false;
         uint32_t in = 0, out = 0;
@@ -177,18 +163,16 @@ TEST_CASE("rewire: a route's other entries keep their bytes") {
         const std::vector<RefId> gone{entries[0], entries[1]};
         return !drop || ck.Run("disconnect", i, drop, [&](const EditScript &s) { return LostEntry(l, ck.F.Text, i, gone, s); });
     });
-    for (const std::string &s : m.Failures) MESSAGE(s);
-    MESSAGE("rewires at ", m.A, " routes, skipping ", m.Skipped, " generated");
-    CHECK(m.Failures.empty());
+    Report(m, std::format("rewires at {} routes", m.A));
     CHECK(m.A == 55);
 }
 
 TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identical") {
-    const Merged m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
-        EditContext ed(l.Terms, l.R.Refs);
+    const Sweep m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
+        EditContext &ed = *l.Ed;
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i) {
             const ValueId v = l.R.Refs.Refs[i].ValueId;
-            if (!HasLexeme(l.Terms.KindOf(v))) continue;
+            if (const Kind k = l.Terms.KindOf(v); k != Kind::Int && k != Kind::Real && !IsLabelled(k)) continue;
             const Edit e = ed.Retext(i, l.Terms.Lexeme(v));
             if (!e) continue;
             ++sw.A;
@@ -203,12 +187,9 @@ TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identica
         }
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i) {
             if (l.Terms.KindOf(l.R.Refs.Refs[i].ValueId) != Kind::Route) continue;
-            const std::vector<ValueId> entries = ed.Entries(i);
-            if (entries.size() < 2) continue;
+            const std::vector<RefId> entries = ed.EntryRefs(i);
             uint32_t in = 0, out = 0;
-            if (l.Terms.KindOf(entries[0]) != Kind::Int || l.Terms.KindOf(entries[1]) != Kind::Int) continue;
-            in = uint32_t(std::stoul(std::string(l.Terms.Lexeme(entries[0]))));
-            out = uint32_t(std::stoul(std::string(l.Terms.Lexeme(entries[1]))));
+            if (entries.size() < 2 || !Decimal(l, entries[0], &in) || !Decimal(l, entries[1], &out)) continue;
             const Edit e = ed.Connect(i, in, out);
             if (!e) continue;
             ++sw.B;
@@ -218,9 +199,7 @@ TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identica
             }
         }
     });
-    for (const std::string &s : m.Failures) MESSAGE(s);
-    MESSAGE("identity retexts at ", m.A, " refs, identity connects at ", m.B, " routes");
-    CHECK(m.Failures.empty());
+    Report(m, std::format("identity retexts at {} refs, identity connects at {} routes", m.A, m.B));
     CHECK(m.A == 118943);
     CHECK(m.B == 22);
 }

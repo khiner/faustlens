@@ -56,45 +56,24 @@ TEST_CASE("prefix minus: the grammar's three productions, which desugar differen
     CHECK(BodyShape("-x'") == "Delay1[NegIdent(x)]");
 }
 
-TEST_CASE("the two power spellings are one primitive under a form tag") {
+TEST_CASE("different spellings of one meaning are different terms") {
     Terms t;
-    const ParseResult a = Parse(t, "process = ^;");
-    const ParseResult b = Parse(t, "process = pow;");
-    REQUIRE(a.Diags.empty());
-    REQUIRE(b.Diags.empty());
-    CHECK(a.Root != b.Root);
-    CHECK(BodyShape("x^y") == "BinOp(^)[Ident(x) Ident(y)]");
-}
-
-TEST_CASE("the two merge spellings are one node under a form tag") {
-    Terms t;
-    const ParseResult a = Parse(t, "process = x :> y;");
-    const ParseResult b = Parse(t, "process = x +> y;");
-    REQUIRE(a.Diags.empty());
-    REQUIRE(b.Diags.empty());
-    CHECK(a.Root != b.Root);
-}
-
-TEST_CASE("literal lexemes are kept verbatim") {
-    Terms t;
-    for (const auto &[a, b] : {std::pair{"3", "3."}, {"3", "3f"}, {".5", "0.5"}, {"3", "+3"}}) {
-        const std::string sa = std::format("process = {};", a);
-        const std::string sb = std::format("process = {};", b);
-        CHECK(Parse(t, sa).Root != Parse(t, sb).Root);
+    for (const auto &[a, b] :
+         {std::pair{"^", "pow"}, {"x :> y", "x +> y"}, {"3", "3."}, {"3", "3f"}, {".5", "0.5"}, {"3", "+3"}, {"route(2, 2)", "route(2, 2, 1, 1)"}}) {
+        CAPTURE(a);
+        const ParseResult first = Parse(t, std::format("process = {};", a)), second = Parse(t, std::format("process = {};", b));
+        REQUIRE(first.Diags.empty());
+        REQUIRE(second.Diags.empty());
+        CHECK(first.Root != second.Root);
     }
+    CHECK(BodyShape("x^y") == "BinOp(^)[Ident(x) Ident(y)]");
+    CHECK(BodyShape("route(2, 2)") == "Route[Int(2) Int(2)]");
 }
 
-TEST_CASE("statements") {
-    CHECK(Accepts("import(\"stdfaust.lib\");"));
-    CHECK(Accepts("declare name \"x\";"));
-    CHECK(Accepts("declare foo author \"me\";"));
-    CHECK(Accepts("doubleprecision process = 1;"));
-    CHECK(Accepts("singleprecision doubleprecision process = 1;"));
-    CHECK(Accepts("process = 1;"));
-    CHECK(Accepts("f(x, y) = x + y;"));
-    CHECK(Accepts("f(0) = 1; f(1) = 2;"));
-    CHECK(!Accepts("process = foo with { import(\"x.lib\"); foo = 1; };"));
-    CHECK(Accepts("process = foo with { foo = environment { import(\"x.lib\"); }; };"));
+TEST_CASE("what the reference rejects") {
+    CHECK_FALSE(Accepts("process = foo with { import(\"x.lib\"); foo = 1; };"));
+    // Keyword-spelled foreign names.
+    CHECK_FALSE(Accepts("process = ffunction(float sinf|sin|sinl(float), <math.h>, \"\");"));
 }
 
 TEST_CASE("consecutive clauses of one name form one Definition") {
@@ -107,43 +86,6 @@ TEST_CASE("consecutive clauses of one name form one Definition") {
     CHECK(t.Children(stmts[0]).size() == 2);
     const ParseResult split = Parse(t, "f(0) = 1;\ng = 3;\nf(1) = 2;");
     CHECK(t.Children(split.Root).size() == 3);
-}
-
-TEST_CASE("the constructs with fixed shapes") {
-    CHECK(Accepts("process = \\(x).(x + 1);"));
-    CHECK(Accepts("process = case { (0) => 1; (x) => x; };"));
-    CHECK(Accepts("process = par(i, 4, i);"));
-    CHECK(Accepts("process = seq(i, 4, i) : sum(j, 2, j) : prod(k, 2, k);"));
-    CHECK(Accepts("process = inputs(x) , outputs(x);"));
-    CHECK(Accepts("process = environment { a = 1; };"));
-    CHECK(Accepts("process = waveform{0, 1, -1, 0.5};"));
-    CHECK(Accepts("process = route(2, 2, 1,1, 2,2);"));
-    CHECK(Accepts("process = route(2, 2);"));
-    CHECK(Accepts("process = component(\"x.dsp\") : library(\"y.lib\").f;"));
-    CHECK(Accepts("process = hslider(\"a\", 0, 0, 1, 0.1);"));
-    CHECK(Accepts("process = vgroup(\"g\", button(\"b\"));"));
-    CHECK(Accepts("process = vbargraph(\"a\", 0, 1);"));
-    CHECK(Accepts("process = soundfile(\"a\", 2);"));
-    // Match the reference rejection of keyword-spelled foreign names.
-    CHECK(Accepts("process = ffunction(float sinhf|sinh|sinhl(float), <math.h>, \"\");"));
-    CHECK(!Accepts("process = ffunction(float sinf|sin|sinl(float), <math.h>, \"\");"));
-    CHECK(Accepts("process = ffunction(float f(), <math.h>, \"\");"));
-    CHECK(Accepts("process = fconstant(int x, <math.h>) , fvariable(float y, <math.h>);"));
-    CHECK(Accepts("process = a letrec { 'x = x + 1; };"));
-    CHECK(Accepts("process = a letrec { 'x = y; where y = 1; };"));
-    CHECK(Accepts("process = a[b = 1;];"));
-    CHECK(Accepts("process = [\"freq\": replace -> synth] with { replace = _; synth = _; };"));
-    Terms t;
-    CHECK(Parse(t, "process = route(2,2);").Root != Parse(t, "process = route(2,2,1,1);").Root);
-}
-
-TEST_CASE("the two-argument route keeps its arity") {
-    Terms t;
-    const ParseResult r = Parse(t, "process = route(2, 2);");
-    REQUIRE(r.Diags.empty());
-    const ValueId route = t.Children(t.Children(t.Child(r.Root, 0))[0]).back();
-    CHECK(t.KindOf(route) == Kind::Route);
-    CHECK(t.Children(route).size() == 2);
 }
 
 TEST_CASE("`[` heads two productions, separated by position") {
@@ -183,14 +125,15 @@ TEST_CASE("spans nest and cover their children") {
     }
 }
 
-TEST_CASE("cursor to box finds the innermost ref") {
+TEST_CASE("a byte's refs start at the innermost") {
     Terms t;
     const std::string src = "process = a : bbb;";
     const ParseResult r = Parse(t, src);
-    const RefId at = r.Refs.Innermost(uint32_t(src.find("bbb") + 1));
-    REQUIRE(at != NoRef);
-    CHECK(t.KindOf(r.Refs.Refs[at].ValueId) == Kind::Ident);
-    CHECK(t.Lexeme(r.Refs.Refs[at].ValueId) == "bbb");
+    const auto innermost = [&](std::string_view needle) { return r.Refs.Refs[r.Refs.Chain(uint32_t(src.find(needle) + 1)).at(0)].ValueId; };
+    CHECK(t.KindOf(innermost("bbb")) == Kind::Ident);
+    CHECK(t.Lexeme(innermost("bbb")) == "bbb");
+    CHECK(t.KindOf(innermost(" : ")) == Kind::Seq);
+    CHECK(r.Refs.Chain(uint32_t(src.size())).empty());
 }
 
 TEST_CASE("nesting past the depth bound is a diagnostic, not a crash") {

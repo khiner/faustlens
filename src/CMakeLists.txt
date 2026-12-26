@@ -111,7 +111,8 @@ add_library(faustlens_lens EXCLUDE_FROM_ALL
     syntax/Edit.cpp
     eval/Lift.cpp
     eval/Expand.cpp
-    query/Snapshot.cpp
+    query/Source.cpp
+    query/Definition.cpp
     query/Origins.cpp)
 target_link_libraries(faustlens_lens PUBLIC faustlens_signal)
 

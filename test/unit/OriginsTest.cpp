@@ -1,5 +1,5 @@
 #include "query/Origins.h"
-#include "query/Snapshot.h"
+#include "query/Source.h"
 #include "signal/Graph.h"
 
 #include "doctest.h"
@@ -21,7 +21,7 @@ std::vector<std::string> Declared(const std::string &source) {
     const ParsedFile &f = s.TermsOf("/p.dsp");
     std::vector<std::string> out;
     for (const ControlOrigin &o : ControlOrigins(graph))
-        for (const Span &at : Marks(f.Refs, o.Term)) out.push_back(o.Label + " " + f.Text.substr(at.Begin, at.End - at.Begin));
+        for (const Span &at : Marks(f, o.Term)) out.push_back(o.Label + " " + f.Text.substr(at.Begin, at.End - at.Begin));
     return out;
 }
 

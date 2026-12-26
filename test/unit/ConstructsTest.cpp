@@ -23,7 +23,7 @@ struct Parsed {
     ValueId Body() const { return ClauseBody(Terms, R.Root); }
     std::string BodyShape() const { return Shape(Terms, Body()); }
     std::string Print() const { return PrintTerm(Terms, R.Root); }
-    uint16_t Variants(uint32_t i) const { return Terms.Get(Stmt(i)).Variants; }
+    uint32_t Variants(uint32_t i) const { return Terms.Get(Stmt(i)).Aux; }
 };
 
 } // namespace
@@ -79,7 +79,7 @@ TEST_CASE("the prefix reaches a definition inside a `with` and a `[defs]`") {
     Parsed const w("process = a with { doubleprecision a = 1; };");
     const ValueId inner = w.Terms.Children(w.Body()).back();
     CHECK(w.Terms.KindOf(inner) == Kind::Definition);
-    CHECK(w.Terms.Get(inner).Variants == Double);
+    CHECK(w.Terms.Get(inner).Aux == Double);
     CheckPutGet(w.Src);
 
     CheckPutGet("process = a[singleprecision b = 1;];");

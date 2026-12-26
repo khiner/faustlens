@@ -96,7 +96,7 @@ ValueId Lifter::Build(BoxId b) {
             // Use pow for nullary power because ^ is infix-only.
             const auto p = Prim(n.Payload);
             const auto form = uint8_t(p == Prim::Pow ? PowSpelling::Fun : PowSpelling::Caret);
-            return Terms.Make(Kind::Prim, form, 0, n.Payload, {});
+            return Terms.Make(Kind::Prim, form, n.Payload, 0, {});
         }
 
         case BoxKind::Seq:
@@ -124,15 +124,15 @@ ValueId Lifter::Build(BoxId b) {
                 kids.push_back(v);
             }
             const StrId label = Terms.InternStr(Quoted(Terms.Str(n.Payload)));
-            return Terms.Make(numeric ? Kind::NumericWidget : Kind::Bargraph, n.Form, 0, label, kids);
+            return Terms.Make(numeric ? Kind::NumericWidget : Kind::Bargraph, n.Form, label, 0, kids);
         }
         case BoxKind::Group: {
             if (!Kids(b, kids)) return NoTerm;
-            return Terms.Make(Kind::Group, n.Form, 0, Terms.InternStr(Quoted(Terms.Str(n.Payload))), kids);
+            return Terms.Make(Kind::Group, n.Form, Terms.InternStr(Quoted(Terms.Str(n.Payload))), 0, kids);
         }
         case BoxKind::Soundfile: {
             kids.push_back(Int(int32_t(n.Aux)));
-            return Terms.Make(Kind::SoundfileBox, 0, 0, Terms.InternStr(Quoted(Terms.Str(n.Payload))), kids);
+            return Terms.Make(Kind::SoundfileBox, 0, Terms.InternStr(Quoted(Terms.Str(n.Payload))), 0, kids);
         }
         case BoxKind::Waveform: {
             const std::vector<double> values = Boxes.WaveformAt(n.Aux);
@@ -148,7 +148,7 @@ ValueId Lifter::Build(BoxId b) {
         case BoxKind::FVar:
             // Aux identifies the include filename here.
             kids.push_back(Str(Terms.Str(n.Aux)));
-            return Terms.Make(kind == BoxKind::FConst ? Kind::FConst : Kind::FVar, n.Form, 0, n.Payload, kids);
+            return Terms.Make(kind == BoxKind::FConst ? Kind::FConst : Kind::FVar, n.Form, n.Payload, 0, kids);
         case BoxKind::FFun: {
             // Preserve the foreign name selected by build precision.
             const Signature &sig = Boxes.SignatureAt(n.Aux);

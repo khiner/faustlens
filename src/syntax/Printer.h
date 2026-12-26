@@ -25,9 +25,10 @@ struct Sink {
     virtual bool AlreadyGrouped(ValueId) { return false; }
     // Return true when the sink emits the complete node.
     virtual bool Retain(ValueId, bool /*needs_parens*/) { return false; }
+    // Return true when the sink emits the operator between a node's operands.
+    virtual bool Join(ValueId) { return false; }
 };
 
-bool NeedsParens(const Terms &, ValueId, const Ctx &);
 void Render(const Terms &, ValueId, const Ctx &, Sink &);
 
 std::string PrintTerm(const Terms &, ValueId, const Ctx & = {});

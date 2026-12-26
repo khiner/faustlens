@@ -30,27 +30,6 @@ Tok SoleNumber(std::string_view text, bool signed_ok) {
     return t == Tok::Int || t == Tok::Float ? t : Tok::Eof;
 }
 
-constexpr uint64_t StatementKinds = KindMask({
-    Kind::Program,
-    Kind::Import,
-    Kind::Declare,
-    Kind::DeclareDef,
-    Kind::Definition,
-    Kind::Clause,
-    Kind::RecDef,
-    Kind::Rule,
-    Kind::Modulator,
-    Kind::Str,
-    Kind::Hole,
-    Kind::MdocBlock,
-    Kind::MdocProse,
-    Kind::MdocEquation,
-    Kind::MdocDiagram,
-    Kind::MdocMetadata,
-    Kind::MdocListing,
-    Kind::MdocNotice,
-});
-
 // Read an Int leaf in plain decimal only.
 bool DecimalInt(const Terms &t, ValueId v, uint32_t *out) {
     if (t.KindOf(v) != Kind::Int) return false;
@@ -106,10 +85,6 @@ LinkedTerm FoldLinked(EditContext &ed, Kind kind, uint8_t form, std::vector<Link
 Edit Replacement(RefId target, LinkedTerm term) { return {target, term.Value, nullptr, std::move(term.Links)}; }
 
 } // namespace
-
-bool IsComposition(Kind k) { return k >= Kind::Seq && k <= Kind::RecComp; }
-
-bool IsExpression(Kind k) { return ((StatementKinds >> int(k)) & 1) == 0; }
 
 EditContext::EditContext(faustlens::Terms &t, const RefTree &tree) : Terms(t), Refs(tree) {
     ParentOf.assign(Refs.Refs.size(), NoRef);
@@ -167,23 +142,15 @@ Edit EditContext::Retext(RefId sel, std::string_view text) {
     if (IsLabelled(kind)) {
         if (SoleToken(text) != Tok::String) return {NoRef, NoTerm, "a label is a quoted string"};
         // Copy before interning can reallocate the table.
-        const TermValue node = Terms.Get(self);
+        const Node node = Terms.Get(self);
         const auto span = Terms.Children(self);
         const std::vector<ValueId> kids(span.begin(), span.end());
-        Edit edit{sel, Terms.Make(kind, node.Form, node.Variants, Terms.InternStr(text), kids)};
+        Edit edit{sel, Terms.Make(kind, node.Form, Terms.InternStr(text), node.Aux, kids)};
         const auto refs = Refs.Children(sel);
         for (uint32_t i = 0; i < refs.size(); ++i) edit.Links.push_back({{i}, refs[i]});
         return edit;
     }
     return {NoRef, NoTerm, "this node has no text of its own"};
-}
-
-std::vector<ValueId> EditContext::Entries(RefId route) const {
-    std::vector<ValueId> out;
-    if (route >= Refs.Refs.size() || KindAt(route) != Kind::Route) return out;
-    const ValueId self = ValueOf(route);
-    if (Terms.Children(self).size() > 2) FlattenPar(Terms, Terms.Child(self, 2), out);
-    return out;
 }
 
 std::vector<RefId> EditContext::EntryRefs(RefId route) const {

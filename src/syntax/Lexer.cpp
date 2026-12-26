@@ -35,7 +35,7 @@ struct Lexer {
                 case LexMode::Listing: Listing(); break;
             }
         }
-        if (Modes.back() == LexMode::Prose || Modes.back() == LexMode::Listing || Modes.size() > 1) { Diag(Code::SynUnterminatedMdoc, I, I); }
+        if (Modes.size() > 1) { Diag(Code::SynUnterminatedMdoc, I, I); }
         Push(Tok::Eof, I);
         return {std::move(Out), std::move(Diags)};
     }
@@ -153,26 +153,21 @@ struct Lexer {
 
     void Number() {
         uint32_t j = I;
-        bool is_float = false;
-        if (Src[j] == '.') {
-            is_float = true;
+        const auto digits = [&] {
+            while (IsDigit(At(j))) ++j;
+        };
+        digits();
+        bool is_float = At(j) == '.';
+        if (is_float) {
             ++j;
-            while (j < Src.size() && IsDigit(Src[j])) ++j;
-        } else {
-            while (j < Src.size() && IsDigit(Src[j])) ++j;
-            if (At(j) == '.') {
-                is_float = true;
-                ++j;
-                while (j < Src.size() && IsDigit(Src[j])) ++j;
-            }
+            digits();
         }
         // Require a complete exponent; `3e` is integer 3 followed by identifier e.
         if (At(j) == 'e') {
-            uint32_t k = j + 1;
-            if (At(k) == '-' || At(k) == '+') ++k;
-            if (IsDigit(At(k))) {
-                while (k < Src.size() && IsDigit(Src[k])) ++k;
-                j = k;
+            const uint32_t first = j + (At(j + 1) == '-' || At(j + 1) == '+' ? 2 : 1);
+            if (IsDigit(At(first))) {
+                j = first;
+                digits();
                 is_float = true;
             }
         }
@@ -224,25 +219,17 @@ struct Lexer {
     }
 
     void Prose() {
-        struct Tag {
-            std::string_view Text;
-            Tok Kind;
-            int8_t Mode;
+        static constexpr Spelling Tags[] = {
+            {"<notice />", Tok::Notice}, {"<notice/>", Tok::Notice},     {"<listing", Tok::BLst}, {"<equation>", Tok::BEqn},
+            {"<diagram>", Tok::BDgm},    {"<metadata>", Tok::BMetadata}, {"</mdoc>", Tok::EDoc},
         };
-        static constexpr Tag Tags[] = {
-            {"<notice />", Tok::Notice, 0}, {"<notice/>", Tok::Notice, 0},     {"<listing", Tok::BLst, 2}, {"<equation>", Tok::BEqn, 1},
-            {"<diagram>", Tok::BDgm, 1},    {"<metadata>", Tok::BMetadata, 1}, {"</mdoc>", Tok::EDoc, -1},
-        };
-        for (const Tag &t : Tags) {
-            if (Has(t.Text)) {
-                Push(t.Kind, I + uint32_t(t.Text.size()));
-                if (t.Mode == -1) PopMode();
-                if (t.Mode == 1) Modes.push_back(LexMode::Default);
-                if (t.Mode == 2) Modes.push_back(LexMode::Listing);
-                return;
-            }
+        if (!TryTable(Tags)) return PushMerged(Tok::DocChar, I + 1);
+        switch (Out.back().Kind) {
+            case Tok::Notice: return;
+            case Tok::EDoc: return PopMode();
+            case Tok::BLst: return Modes.push_back(LexMode::Listing);
+            default: return Modes.push_back(LexMode::Default);
         }
-        PushMerged(Tok::DocChar, I + 1);
     }
 
     void Listing() {
@@ -252,16 +239,8 @@ struct Lexer {
             PopMode();
             return;
         }
-        static constexpr Spelling Attrs[] = {
-            {"dependencies", Tok::LstDependencies},
-            {"distributed", Tok::LstDistributed},
-            {"mdoctags", Tok::LstMdoctags},
-            {"false", Tok::LstFalse},
-            {"true", Tok::LstTrue},
-            {"=", Tok::LstEq},
-            {"\"", Tok::LstQ},
-        };
-        if (TryTable(Attrs)) return;
+        for (int t = int(Tok::LstTrue); t <= int(Tok::LstQ); ++t)
+            if (const std::string_view text = TokenText(Tok(t)); Has(text)) return Push(Tok(t), I + uint32_t(text.size()));
         PushMerged(Tok::LstSkipped, I + 1);
     }
 };
@@ -269,15 +248,6 @@ struct Lexer {
 } // namespace
 
 LexResult Lex(std::string_view src) { return Lexer(src).Run(); }
-
-size_t LastTokenBegin(std::string_view text) {
-    size_t begin = 0;
-    for (const Token &t : Lex(text).Tokens) {
-        if (t.Kind == Tok::Eof) break;
-        begin = t.Begin;
-    }
-    return begin;
-}
 
 bool WouldFuse(std::string_view left, std::string_view right) {
     if (left.empty() || right.empty()) return false;
@@ -302,7 +272,8 @@ void AppendUnfused(std::string &out, size_t &anchor, std::string_view text) {
     if (text.empty()) return;
     if (WouldFuse(std::string_view(out).substr(anchor), text)) out += ' ';
     out.append(text);
-    anchor += LastTokenBegin(std::string_view(out).substr(anchor));
+    const TokenVector tokens = Lex(std::string_view(out).substr(anchor)).Tokens;
+    if (tokens.size() > 1) anchor += tokens[tokens.size() - 2].Begin; // the last is Eof
 }
 
 } // namespace faustlens

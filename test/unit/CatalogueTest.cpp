@@ -138,8 +138,8 @@ TEST_CASE("a waveform's numbers carry their sign, and take no stage") {
 TEST_CASE("rewire a route: one pair added and taken back out") {
     File f("process = route(2, 2, 1, 1, 2, 2);");
     const RefId route = f.RefFor("route(2, 2, 1, 1, 2, 2)");
-    CHECK(f.After(f.Ed->Connect(route, 1, 2)) == "process = route(2,2,1,1,2,2,1,2);");
-    CHECK(f.After(f.Ed->Disconnect(route, 1, 1)) == "process = route(2,2,2, 2);");
+    CHECK(f.After(f.Ed->Connect(route, 1, 2)) == "process = route(2, 2, 1, 1, 2, 2, 1, 2);");
+    CHECK(f.After(f.Ed->Disconnect(route, 1, 1)) == "process = route(2, 2, 2, 2);");
     CHECK(f.After(f.Ed->Connect(route, 2, 2)) == f.Src);
     CHECK(f.Ed->Disconnect(route, 3, 3).Declined != nullptr);
 }
@@ -147,10 +147,10 @@ TEST_CASE("rewire a route: one pair added and taken back out") {
 TEST_CASE("rewire the last pair out, and the route loses its entries") {
     File f("process = route(2, 2, 1, 1);");
     const RefId route = f.RefFor("route(2, 2, 1, 1)");
-    CHECK(f.After(f.Ed->Disconnect(route, 1, 1)) == "process = route(2,2);");
+    CHECK(f.After(f.Ed->Disconnect(route, 1, 1)) == "process = route(2, 2);");
 }
 
 TEST_CASE("rewire a route that has no entries yet") {
     File f("process = route(2, 2);");
-    CHECK(f.After(f.Ed->Connect(f.RefFor("route(2, 2)"), 1, 1)) == "process = route(2,2,1,1);");
+    CHECK(f.After(f.Ed->Connect(f.RefFor("route(2, 2)"), 1, 1)) == "process = route(2, 2, 1, 1);");
 }

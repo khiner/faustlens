@@ -357,13 +357,13 @@ ValueId Evaluator::LetRecToWith(ValueId t) {
     std::vector<ValueId> defs;
     {
         const ValueId clause = Terms.Make(Kind::Clause, {rec});
-        defs.push_back(Terms.Make(Kind::Definition, 0, 0, LetrecBody, {clause}));
+        defs.push_back(Terms.Make(Kind::Definition, 0, LetrecBody, 0, {clause}));
     }
     for (uint32_t i = 0; i < n; ++i) {
         ValueId sel = i == 0 ? wire : cut;
         for (uint32_t j = 1; j < n; ++j) sel = par(sel, j == i ? wire : cut);
         const ValueId clause = Terms.Make(Kind::Clause, {seq(body_name, sel)});
-        defs.push_back(Terms.Make(Kind::Definition, 0, 0, Terms.Get(kids[1 + i]).Payload, {clause}));
+        defs.push_back(Terms.Make(Kind::Definition, 0, Terms.Get(kids[1 + i]).Payload, 0, {clause}));
     }
 
     std::vector<ValueId> withkids{kids[0]};
@@ -432,7 +432,7 @@ EnvId Evaluator::EnvironmentLayer(ValueId environment, EnvId env) {
 }
 
 bool Evaluator::Admitted(ValueId stmt) {
-    const uint16_t variants = Terms.Get(stmt).Variants;
+    const uint32_t variants = Terms.Get(stmt).Aux;
     if (variants == 0 || (variants & Double) != 0) return true;
     Raise(Code::InfoPrecisionFiltered, stmt, {}, Severity::Info);
     return false;
@@ -514,7 +514,7 @@ BoxId Evaluator::EvalIdent(StrId name, EnvId env, ValueId subject) {
 }
 
 BoxId Evaluator::RealEval(ValueId t, EnvId env, bool pattern) {
-    const TermValue n = Terms.Get(t); // Copy before node construction grows the arena.
+    const Node n = Terms.Get(t); // Copy before node construction grows the arena.
     const std::vector<ValueId> kids = TermKids(t);
     const auto eval_in = [&](ValueId c, EnvId e) { return pattern ? EvalInPattern(c, e) : Eval(c, e); };
     const auto eval = [&](ValueId c) { return eval_in(c, env); };

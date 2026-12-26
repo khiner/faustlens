@@ -1,7 +1,5 @@
 #include "property/Retentive.h"
 
-#include "syntax/Edit.h"
-
 #include <algorithm>
 #include <span>
 
@@ -9,14 +7,12 @@ namespace faustlens::test {
 
 Loaded::Loaded(const CorpusFile &f) : R(Parse(Terms, f.Text)) {
     Ctx.emplace(Terms, f.Text, R.Refs, R.Tokens);
-    Parent.assign(R.Refs.Refs.size(), NoRef);
-    for (RefId i = 0; i < R.Refs.Refs.size(); ++i)
-        for (const RefId c : R.Refs.Children(i)) Parent[c] = i;
+    Ed.emplace(Terms, R.Refs);
 }
 
 bool Loaded::AcceptsExpression(RefId i) const {
     if (!IsExpression(Terms.KindOf(R.Refs.Refs[i].ValueId))) return false;
-    const RefId p = Parent[i];
+    const RefId p = Ed->ParentOf[i];
     return p == NoRef || Terms.KindOf(R.Refs.Refs[p].ValueId) != Kind::Waveform;
 }
 
@@ -32,19 +28,9 @@ const char *BadScript(const EditScript &script, const TermRef &target) {
 }
 
 bool BytesSurvive(std::string_view src, uint32_t begin, uint32_t end, const EditScript &script) {
-    bool clobbered = false;
-    for (const Replacement &rep : script) {
-        if (rep.Begin >= end) break;
-        if (rep.End <= begin) continue;
-        clobbered = true;
-        break;
-    }
-    if (!clobbered) return true;
     const std::string_view bytes = src.substr(begin, end - begin);
-    if (bytes.empty()) return true;
-    for (const Replacement &rep : script)
-        if (rep.Text.find(bytes) != std::string::npos) return true;
-    return false;
+    return std::ranges::none_of(script, [&](const Replacement &rep) { return rep.Begin < end && rep.End > begin; }) ||
+        std::ranges::any_of(script, [&](const Replacement &rep) { return rep.Text.contains(bytes); });
 }
 
 bool Survives(const Loaded &l, std::string_view src, const TermRef &d, const TermRef &target, const EditScript &script) {
@@ -80,12 +66,6 @@ RefId LostBytes(const Loaded &l, std::string_view src, RefId target, std::span<c
     return NoRef;
 }
 
-bool Skipped(const CorpusFile &f, Sweep &sw) {
-    if (!IsGeneratedOutlier(f.Relative)) return false;
-    sw.Skipped = true;
-    return true;
-}
-
 bool CommentsSalvaged(const Loaded &l, const CorpusFile &f, const EditScript &script, size_t &seen) {
     bool kept = true;
     for (const Replacement &rep : script) {
@@ -97,17 +77,6 @@ bool CommentsSalvaged(const Loaded &l, const CorpusFile &f, const EditScript &sc
         }
     }
     return kept;
-}
-
-Merged Merge(std::span<const Sweep> per_file) {
-    Merged m;
-    for (const Sweep &s : per_file) {
-        m.Failures.insert(m.Failures.end(), s.Failures.begin(), s.Failures.end());
-        m.A += s.A;
-        m.B += s.B;
-        m.Skipped += s.Skipped;
-    }
-    return m;
 }
 
 } // namespace faustlens::test

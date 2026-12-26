@@ -9,13 +9,21 @@ namespace faustlens {
 namespace {
 
 // Match printer traversal to refs in preorder.
+// Collect the context of each ref, in order.
 struct CtxCollector : Sink {
+    const Terms &Terms;
     const RefTree &Refs;
     std::vector<Ctx> Out;
 
-    explicit CtxCollector(const RefTree &r) : Refs(r) {}
+    CtxCollector(const faustlens::Terms &t, const RefTree &r) : Terms(t), Refs(r) {}
     void Print(std::string_view) override {}
-    void Enter(ValueId, const Ctx &ctx) override { Out.push_back(ctx); }
+    void Enter(ValueId v, const Ctx &ctx) override {
+        auto last = RefId(Out.size());
+        // A hole is printed as its text, without the refs inside it.
+        if (Terms.KindOf(v) == Kind::Hole)
+            while (!Refs.Children(last).empty()) last = Refs.Children(last).back();
+        Out.resize(last + 1, ctx);
+    }
     // Use top-level precedence inside retained parentheses to preserve identity splices.
     bool AlreadyGrouped(ValueId) override {
         if (Out.empty() || Out.size() > Refs.Refs.size()) return false;
@@ -41,6 +49,7 @@ struct SpliceSink : Sink {
     std::vector<Piece> Pieces;
     std::vector<std::pair<uint32_t, uint32_t>> Retained;
     uint32_t ClaimCursor = 0, Cursor = 0;
+    const SpliceContext::Gap *Model = nullptr; // spacing for new operators
     std::string Pending;
     size_t Anchor = 0;
     EditScript Script;
@@ -70,6 +79,7 @@ struct SpliceSink : Sink {
         const RefId r = Claim(v);
         if (r == NoRef) return false;
         const TermRef &ref = Refs.Refs[r];
+        if (const auto *gap = Sc.GapTo(ref.OuterBegin); gap != nullptr && gap->Begin >= Target.OuterBegin && gap->Lead < gap->End) Keep(gap->Lead, gap->End);
         if (ref.OuterBegin != ref.SpanBegin || ref.OuterEnd != ref.SpanEnd) {
             Keep(ref.OuterBegin, ref.OuterEnd);
             return true;
@@ -80,6 +90,45 @@ struct SpliceSink : Sink {
         Keep(ref.SpanBegin, ref.SpanEnd);
         if (needs_parens || grammar_changes) Print(")");
         return true;
+    }
+
+    bool Join(ValueId v) override {
+        const Node &op = Sc.Terms.Get(v);
+        const auto comma = [](const Node &t) { return Kind{t.Kind} == Kind::Par || Kind{t.Kind} == Kind::Route; };
+        const auto same = [&](const SpliceContext::Gap &gap) {
+            const Node &other = Sc.Terms.Get(gap.Of);
+            return (comma(op) && comma(other)) || (other.Kind == op.Kind && other.Form == op.Form && other.Payload == op.Payload);
+        };
+        if (const auto *gap = Sc.GapFrom(ClaimCursor); gap != nullptr && gap->End <= Target.OuterEnd && same(*gap)) {
+            Model = gap;
+            Keep(gap->Begin, gap->Lead);
+            return true;
+        }
+        if (Model == nullptr || !same(*Model)) {
+            // Try the target's own operator, then the ones on either side of the target.
+            Model = nullptr;
+            const auto kids = Refs.Children(RefId(&Target - Refs.Refs.data()));
+            for (const auto *gap : {kids.empty() ? nullptr : Sc.GapFrom(Refs.Refs[kids[0]].OuterEnd), Sc.GapTo(Target.OuterBegin), Sc.GapFrom(Target.OuterEnd)})
+                if (Model == nullptr && gap != nullptr && same(*gap)) Model = gap;
+        }
+        if (Model == nullptr) return false;
+        Print(WithoutComments(Model->Begin, Model->Lead));
+        return true;
+    }
+
+    std::string WithoutComments(uint32_t begin, uint32_t end) const {
+        std::string out;
+        for (auto it = std::ranges::upper_bound(Sc.Tokens, begin, {}, &Token::End); it != Sc.Tokens.end() && it->Begin < end; ++it) {
+            if (IsComment(it->Kind)) continue;
+            const std::string_view text = S.substr(it->Begin, it->End - it->Begin);
+            // Join the blanks on either side of a comment.
+            if (it->Kind == Tok::Whitespace && !out.empty() && out.back() == ' ') {
+                if (!text.contains('\n')) continue;
+                out.erase(out.find_last_not_of(" \t") + 1);
+            }
+            out.append(text);
+        }
+        return out;
     }
 
     EditScript Finish() {
@@ -163,12 +212,8 @@ struct SpliceSink : Sink {
         const TokenVector &tokens = Sc.Tokens;
         const auto first = std::ranges::upper_bound(tokens, begin, {}, &Token::End);
 
-        uint32_t pivot = end;
-        for (auto it = first; it != tokens.end() && it->Begin < end; ++it) {
-            if (IsTrivia(it->Kind)) continue;
-            pivot = it->Begin;
-            break;
-        }
+        const auto content = std::ranges::find_if_not(first, tokens.end(), IsTrivia, &Token::Kind);
+        const uint32_t pivot = content == tokens.end() ? end : std::min(end, content->Begin);
         std::string before, after;
         for (auto it = first; it != tokens.end() && it->Begin < end; ++it) {
             if (!IsComment(it->Kind)) continue;
@@ -176,17 +221,22 @@ struct SpliceSink : Sink {
             const auto kept = std::ranges::upper_bound(Retained, it->Begin, {}, &std::pair<uint32_t, uint32_t>::first);
             if (kept != Retained.begin() && std::prev(kept)->second >= it->End) continue;
             const std::string_view comment = S.substr(it->Begin, it->End - it->Begin);
+            // A line comment keeps its newline and the indentation of what follows.
+            const auto next = std::next(it);
+            const std::string_view space = it->Kind == Tok::BlockComment ? " " :
+                next->Kind == Tok::Whitespace                            ? S.substr(next->Begin, next->End - next->Begin) :
+                                                                           "\n";
             if (it->Begin < pivot) {
-                before += ' ';
+                if (before.empty() || before.back() == '/') before += ' ';
                 before.append(comment);
-                // Preserve a newline after a line comment.
-                if (it->Kind == Tok::LineComment) before += '\n';
+                if (it->Kind == Tok::LineComment) before.append(space);
             } else {
                 after.append(comment);
-                after += it->Kind == Tok::LineComment ? '\n' : ' ';
+                after.append(space);
             }
         }
         if (before.empty() && after.empty()) return std::string(text);
+        if (!before.empty() && before.back() != '/' && text.starts_with(' ')) text.remove_prefix(1);
         return std::format("{}{}{}", before, text, after);
     }
 };
@@ -208,14 +258,45 @@ std::string ApplyScript(std::string_view src, const EditScript &script) {
 SpliceContext::SpliceContext(const faustlens::Terms &t, std::string_view text, const RefTree &tree, const TokenVector &toks)
     : Terms(t), Src(text), Refs(tree), Tokens(toks) {
     if (!Refs.Refs.empty()) {
-        CtxCollector collector(Refs);
+        CtxCollector collector(Terms, Refs);
         Render(Terms, Refs.Refs[Refs.Root()].ValueId, Ctx{}, collector);
         Ctxs = std::move(collector.Out);
     }
     LineStarts.push_back(0);
     for (uint32_t i = 0; i < Src.size(); ++i)
         if (Src[i] == '\n') LineStarts.push_back(i + 1);
-    for (RefId r = 0; r < Refs.Refs.size(); ++r) ByValue[Refs.Refs[r].ValueId].push_back(r);
+    for (RefId r = 0; r < Refs.Refs.size(); ++r) {
+        const ValueId v = Refs.Refs[r].ValueId;
+        ByValue[v].push_back(r);
+        const auto kids = Refs.Children(r);
+        const Kind kind = Terms.KindOf(v);
+        if (kind == Kind::Route || ((IsComposition(kind) || kind == Kind::BinOp) && kids.size() == 2))
+            for (size_t i = 1; i < kids.size(); ++i) Gaps.push_back({Refs.Refs[kids[i - 1]].OuterEnd, Refs.Refs[kids[i]].OuterBegin, 0, v});
+    }
+    for (Gap &gap : Gaps) gap.Lead = LeadOf(gap);
+    std::ranges::sort(Gaps, {}, &Gap::Begin);
+}
+
+uint32_t SpliceContext::LeadOf(const Gap &gap) const {
+    auto it = std::ranges::upper_bound(Tokens, gap.Begin, {}, &Token::End);
+    while (it != Tokens.end() && IsTrivia(it->Kind)) ++it; // up to the operator
+    uint32_t lead = gap.End;
+    for (++it; it < Tokens.end() && it->Begin < gap.End; ++it) {
+        // Comments on the operator's line belong to what precedes them.
+        if (it->Kind == Tok::Whitespace && Src.substr(it->Begin, it->End - it->Begin).contains('\n')) return it->End;
+        if (IsComment(it->Kind)) lead = std::min(lead, it->Begin);
+    }
+    return lead;
+}
+
+const SpliceContext::Gap *SpliceContext::GapFrom(uint32_t begin) const {
+    const auto it = std::ranges::lower_bound(Gaps, begin, {}, &Gap::Begin);
+    return it != Gaps.end() && it->Begin == begin ? &*it : nullptr;
+}
+
+const SpliceContext::Gap *SpliceContext::GapTo(uint32_t end) const {
+    const auto it = std::ranges::lower_bound(Gaps, end, {}, &Gap::End);
+    return it != Gaps.end() && it->End == end ? &*it : nullptr;
 }
 
 const std::vector<RefId> *SpliceContext::Claims(ValueId v) const {
@@ -232,13 +313,11 @@ Ctx SpliceContext::At(RefId target) const {
     return ctx;
 }
 
-EditScript SpliceContext::Splice(RefId target, ValueId new_root, const Ctx &ctx0) const {
+EditScript SpliceContext::Splice(RefId target, ValueId new_root) const {
     SpliceSink sink(*this, target);
-    Render(Terms, new_root, ctx0, sink);
+    Render(Terms, new_root, At(target), sink);
     return sink.Finish();
 }
-
-EditScript SpliceContext::Splice(RefId target, ValueId new_root) const { return Splice(target, new_root, At(target)); }
 
 EditScript SpliceContext::Splice(const Edit &edit) const {
     if (edit.Target >= Refs.Refs.size()) return {};

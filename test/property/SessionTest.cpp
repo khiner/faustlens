@@ -1,6 +1,6 @@
 // Compare compiles in an edited session with compiles in a fresh one, including failures.
 #include "property/Corpus.h"
-#include "query/Snapshot.h"
+#include "query/Source.h"
 #include "signal/Graph.h"
 #include "signal/Ui.h"
 
@@ -44,7 +44,7 @@ std::string Describe(Session &s, const Graph &g) {
         out += std::format("{} {} {}:", int(d.Severity), CodeName(d.Code), d.Payload);
         for (const auto &[path, _] : g.Eval.Inputs.Files) {
             if (d.Subject == NoValue && s.Terms.Str(d.File) != path) continue;
-            for (const Span &at : d.Subject == NoValue ? std::vector{Span{d.Begin, d.End}} : Marks(s.TermsOf(path).Refs, d.Subject))
+            for (const Span &at : d.Subject == NoValue ? std::vector{Span{d.Begin, d.End}} : Marks(s.TermsOf(path), d.Subject))
                 out += std::format(" {}[{},{})", path, at.Begin, at.End);
         }
         out += '\n';

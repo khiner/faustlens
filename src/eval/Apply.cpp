@@ -203,7 +203,7 @@ BoxId Evaluator::MatchArgument(BoxId pm, BoxId arg, ValueId subject) {
 }
 
 BoxId Evaluator::EvalInPattern(ValueId t, EnvId env) {
-    const TermValue n = Terms.Get(t);
+    const Node n = Terms.Get(t);
     const std::vector<ValueId> kids = TermKids(t);
     const auto pat = [&](ValueId c) { return EvalInPattern(c, env); };
 

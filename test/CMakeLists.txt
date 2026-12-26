@@ -11,6 +11,7 @@ add_executable(faustlens_tests
     unit/PrinterTest.cpp
     unit/SpliceTest.cpp
     unit/ExpandTest.cpp
+    unit/DefinitionTest.cpp
     unit/OriginsTest.cpp
     unit/CatalogueTest.cpp
     unit/VfsTest.cpp
@@ -20,6 +21,7 @@ add_executable(faustlens_tests
     property/Retentive.cpp
     property/CorpusTest.cpp
     property/EditTest.cpp
+    property/DefinitionTest.cpp
     property/HoleExtentTest.cpp
     property/SessionTest.cpp
     property/TypesTest.cpp

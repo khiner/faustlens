@@ -26,7 +26,6 @@ enum class Code : uint16_t {
     EvalArityMismatch,
     EvalNoMatchingRule,
     EvalRedefinition,
-    EvalRuleShadowed, // warning
     EvalNotApplicable,
     EvalBadAccess,
     EvalNonConstantIterationCount,
@@ -57,7 +56,6 @@ struct Diagnostic {
     uint32_t Subject = NoValue;
     uint32_t File = 0; // file resolution index
     uint32_t Begin = 0, End = 0;
-    std::vector<uint32_t> Related;
     std::string Payload;
 };
 

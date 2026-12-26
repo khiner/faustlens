@@ -1,6 +1,7 @@
 #pragma once
 
 #include "property/Corpus.h"
+#include "syntax/Edit.h"
 #include "syntax/Parser.h"
 #include "syntax/Splice.h"
 
@@ -18,7 +19,7 @@ struct Loaded {
     Terms Terms;
     ParseResult R;
     std::optional<SpliceContext> Ctx;
-    std::vector<RefId> Parent;
+    std::optional<EditContext> Ed;
 
     explicit Loaded(const CorpusFile &);
 
@@ -39,40 +40,33 @@ RefId LostBytes(const Loaded &, std::string_view src, RefId target, std::span<co
 // Bound full-file reparsing to sampled refs.
 constexpr size_t ReparseBudget = 40;
 
+// What a check found in one file, or in all of them.
 struct Sweep {
-    std::vector<std::string> Failures;
-    size_t A = 0, B = 0;
-    bool Skipped = false;
-};
-
-bool Skipped(const CorpusFile &, Sweep &);
-
-// Count comments skipped while checking re-emission.
-bool CommentsSalvaged(const Loaded &, const CorpusFile &, const EditScript &, size_t &seen);
-
-struct Merged {
     std::vector<std::string> Failures;
     size_t A = 0, B = 0, Skipped = 0;
 };
 
-Merged Merge(std::span<const Sweep> per_file);
+// Count comments skipped while checking re-emission.
+bool CommentsSalvaged(const Loaded &, const CorpusFile &, const EditScript &, size_t &seen);
 
-inline void Report(const Merged &m, const char *what) {
-    for (const std::string &s : m.Failures) MESSAGE(s);
-    MESSAGE(what, " at ", m.A, " refs, salvaging ", m.B, " comments, skipping ", m.Skipped, " generated");
-    CHECK(m.Failures.empty());
+inline void Report(const Sweep &all, const std::string &counts) {
+    for (const std::string &failure : all.Failures) FAIL_CHECK(failure);
+    MESSAGE(counts, ", skipping ", all.Skipped, " generated");
 }
 
 // Run body for each corpus file across available cores.
-template<class Body> Merged SweepFiles(Body body) {
-    return Merge(MapEach<Sweep>(WholeCorpus(), [&body](const CorpusFile &f) {
-        Sweep sw;
-        if (Skipped(f, sw)) return sw;
-        Loaded l(f);
-        if (!l.R.Diags.empty()) return sw;
-        body(f, l, sw);
-        return sw;
-    }));
+template<class Body> Sweep SweepFiles(Body body) {
+    Sweep all;
+    for (Sweep &file : MapEach<Sweep>(WholeCorpus(), [&body](const CorpusFile &f) {
+             Sweep sw;
+             if (IsGeneratedOutlier(f.Relative)) sw.Skipped = 1;
+             else if (Loaded l(f); l.R.Diags.empty()) body(f, l, sw);
+             return sw;
+         })) {
+        all.Failures.append_range(std::move(file.Failures));
+        all.A += file.A, all.B += file.B, all.Skipped += file.Skipped;
+    }
+    return all;
 }
 
 } // namespace faustlens::test

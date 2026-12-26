@@ -16,7 +16,7 @@
 namespace faustlens::test {
 
 inline std::string Shape(const Terms &t, ValueId v) {
-    const TermValue &n = t.Get(v);
+    const Node &n = t.Get(v);
     std::string out(KindName(t.KindOf(v)));
     switch (t.KindOf(v)) {
         case Kind::Int:

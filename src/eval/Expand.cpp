@@ -1,8 +1,6 @@
 #include "eval/Expand.h"
 
-#include "eval/Eval.h"
 #include "eval/Lift.h"
-#include "query/Snapshot.h"
 
 #include <algorithm>
 #include <expected>
@@ -10,19 +8,14 @@
 #include <vector>
 
 namespace faustlens {
-namespace {
 
-std::expected<EnvId, const char *> ContextAt(Evaluator &e, const FileView &f, RefId at) {
+std::expected<EnvId, const char *> ContextAt(Evaluator &e, const ParsedFile &f, RefId at) {
     if (at >= f.Refs.Refs.size()) return std::unexpected("nothing is selected");
-    if (e.Session.TermsOf(f.Path).Text != f.Text) return std::unexpected("the source changed; wait for the current diagram");
-    EditContext refs{e.Terms, f.Refs};
-    std::vector<RefId> ancestors;
-    for (RefId r{at}; r != NoRef; r = refs.Parent(r)) ancestors.push_back(r);
-    std::ranges::reverse(ancestors);
+    const auto ancestors{f.Refs.PathTo(at)};
     EnvId env{e.Layer(f.Path).value_or(NilEnv)};
     for (size_t i{0}; i + 1 < ancestors.size(); ++i) {
         const RefId r{ancestors[i]}, child{ancestors[i + 1]};
-        const ValueId v{refs.ValueOf(r)};
+        const ValueId v{f.Refs.Refs[r].ValueId};
         const auto children{f.Refs.Children(r)};
         switch (e.Terms.KindOf(v)) {
             case Kind::Definition:
@@ -33,26 +26,26 @@ std::expected<EnvId, const char *> ContextAt(Evaluator &e, const FileView &f, Re
                 if (child != children.back()) return std::unexpected("select the function body or a call");
                 std::vector<ValueId> params;
                 for (size_t k{0}; k + 1 < children.size(); ++k) {
-                    const ValueId param{refs.ValueOf(children[k])};
+                    const ValueId param{f.Refs.Refs[children[k]].ValueId};
                     const Kind kind{e.Terms.KindOf(param)};
                     if (kind != Kind::Ident && kind != Kind::Str) return std::unexpected("select a call to supply the pattern arguments");
                     const ValueId name{e.Terms.MakeLeaf(Kind::Str, e.Terms.Get(param).Payload)};
                     if (std::ranges::contains(params, name)) return std::unexpected("select a call to supply the pattern arguments");
                     params.push_back(name);
                 }
-                ValueId lambda{e.NestLambda(params, refs.ValueOf(child))};
+                ValueId lambda{e.NestLambda(params, f.Refs.Refs[child].ValueId)};
                 for (size_t k{0}; k < params.size(); ++k) {
                     env = e.SymbolicEnvironment(lambda, env);
                     lambda = e.Terms.Child(lambda, 1);
                 }
                 break;
             }
-            case Kind::With:
-            case Kind::Environment: {
-                const auto defs{e.Terms.Children(v).subspan(e.Terms.KindOf(v) == Kind::With)};
-                env = e.Envs.Push(env, e.BindingsFromDefs(defs, v, BindKind::Definition, NilEnv));
+            case Kind::With: {
+                const auto kids{e.TermKids(v)};
+                env = e.Envs.Push(env, e.BindingsFromDefs(std::span{kids}.subspan(1), v, BindKind::Definition, NilEnv));
                 break;
             }
+            case Kind::Environment: env = e.EnvironmentLayer(v, env); break;
             case Kind::Iterate:
                 if (child == children.back()) return std::unexpected("select the iteration to include all its instances");
                 break;
@@ -63,6 +56,8 @@ std::expected<EnvId, const char *> ContextAt(Evaluator &e, const FileView &f, Re
     }
     return env;
 }
+
+namespace {
 
 std::vector<SlotName> VisibleSlots(const Evaluator &e, EnvId env) {
     std::unordered_set<StrId> names;
@@ -77,8 +72,9 @@ std::vector<SlotName> VisibleSlots(const Evaluator &e, EnvId env) {
 
 } // namespace
 
-Edit Expand(Session &session, const FileView &f, RefId at) {
-    Evaluator e{session, f.Path};
+Edit Expand(Session &session, const std::string &path, RefId at) {
+    const ParsedFile &f{session.TermsOf(path)};
+    Evaluator e{session, path};
     const auto context{ContextAt(e, f, at)};
     if (!context) return {NoRef, NoTerm, context.error()};
     const ValueId value{f.Refs.Refs[at].ValueId};

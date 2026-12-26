@@ -54,17 +54,11 @@ struct RefBuilder {
         Refs[r].OuterEnd = end;
     }
 
-    RefTree Finish(RefId root) {
+    // Use an explicit stack to avoid recursion depth limits.
+    RefTree Finish(RefId root) const {
         RefTree out;
-        if (root == NoRef) return out;
         out.Refs.reserve(Refs.size());
         out.ChildPool.reserve(Pool.size());
-        Emit(root, out);
-        return out;
-    }
-
-    // Use an explicit stack to avoid recursion depth limits.
-    void Emit(RefId root, RefTree &out) {
         struct Pending {
             RefId Src;
             RefId Self;
@@ -90,6 +84,7 @@ struct RefBuilder {
             out.ChildPool[out.Refs[p.Self].FirstChild + i] = RefId(out.Refs.size());
             place(Pool[s.FirstChild + i]);
         }
+        return out;
     }
 };
 
@@ -104,9 +99,7 @@ struct Parser {
     uint32_t LastEnd = 0;
     uint32_t Depth = 0;
     std::vector<Frame> Frames;
-    // Preserve completed children in recovery holes.
-    std::vector<Built> Orphans;
-    size_t OrphanBase = 0;
+    std::vector<Built> Orphans; // built nodes without a parent yet, for recovery holes
 
     Parser(faustlens::Terms &t, std::string_view s, uint32_t f) : Terms(t), Src(s), File(f) {
         LexResult lex = Lex(Src);
@@ -138,23 +131,14 @@ struct Parser {
         FrameGuard(Parser &parser, Frame f) : P(parser) { P.Frames.push_back(f); }
         ~FrameGuard() { P.Frames.pop_back(); }
     };
-    struct ItemGuard {
-        Parser &P;
-        size_t Saved;
-        explicit ItemGuard(Parser &parser) : P(parser), Saved(parser.OrphanBase) { P.OrphanBase = P.Orphans.size(); }
-        ~ItemGuard() { P.OrphanBase = Saved; }
-    };
 
     void SkipTrivia() {
         while (Cur < Tokens.size() && IsTrivia(Tokens[Cur].Kind)) ++Cur;
     }
     Tok Peek() const { return Tokens[Cur].Kind; }
-    Tok PeekAhead(uint32_t n) const {
-        uint32_t i = Cur;
-        while (n-- > 0) {
-            ++i;
-            while (i < Tokens.size() && IsTrivia(Tokens[i].Kind)) ++i;
-        }
+    Tok PeekNext() const {
+        uint32_t i = Cur + 1;
+        while (i < Tokens.size() && IsTrivia(Tokens[i].Kind)) ++i;
         return i < Tokens.size() ? Tokens[i].Kind : Tok::Eof;
     }
     bool At(Tok t) const { return Peek() == t; }
@@ -199,27 +183,28 @@ struct Parser {
         std::vector<ValueId> ids;
         ids.reserve(kids.size());
         for (const Built &b : kids) ids.push_back(b.V);
-        const ValueId v = Terms.Make(k, form, variants, payload, ids);
+        const ValueId v = Terms.Make(k, form, payload, variants, ids);
         const RefId r = Refs.Add(v, begin, end, kids);
-        assert(orphans.size() >= kids.size());
+        assert(Orphans.size() >= kids.size());
         Orphans.resize(Orphans.size() - kids.size());
         const Built b{v, r};
         Orphans.push_back(b);
         return b;
     }
+    // End the node after the last token taken.
+    Built Node(Kind k, uint8_t form, uint16_t variants, uint32_t payload, std::span<const Built> kids, uint32_t begin) {
+        return Node(k, form, variants, payload, kids, begin, LastEnd);
+    }
+    Built Node(Kind k, uint8_t form, uint16_t variants, uint32_t payload, std::initializer_list<Built> kids, uint32_t begin) {
+        return Node(k, form, variants, payload, std::span<const Built>(kids.begin(), kids.size()), begin, LastEnd);
+    }
     Built Node(Kind k, std::span<const Built> kids, uint32_t begin) { return Node(k, 0, 0, 0, kids, begin, LastEnd); }
-    Built Node(Kind k, uint8_t form, uint16_t variants, uint32_t payload, std::initializer_list<Built> kids, uint32_t begin, uint32_t end) {
-        return Node(k, form, variants, payload, std::span<const Built>(kids.begin(), kids.size()), begin, end);
-    }
-    Built Node(Kind k, std::initializer_list<Built> kids, uint32_t begin) {
-        return Node(k, 0, 0, 0, std::span<const Built>(kids.begin(), kids.size()), begin, LastEnd);
-    }
-    Built Leaf(Kind k, uint32_t payload, uint32_t begin, uint32_t end) { return Node(k, 0, 0, payload, {}, begin, end); }
+    Built Leaf(Kind k, uint32_t payload, uint32_t begin) { return Node(k, 0, 0, payload, {}, begin, LastEnd); }
     Built LeafHere(Kind k) {
-        const uint32_t b = Begin(), e = End();
+        const uint32_t begin = Begin();
         const StrId s = Terms.InternStr(Text());
         Bump();
-        return Leaf(k, s, b, e);
+        return Leaf(k, s, begin);
     }
     StrId ExpectLexeme(Tok t) {
         if (!At(t)) Fail();
@@ -263,22 +248,20 @@ struct Parser {
         return {from, to};
     }
 
-    Built MakeHole() {
+    // Keep the children completed since the item began.
+    Built MakeHole(size_t first_orphan) {
         const auto [from, to] = Sync();
-        std::vector<Built> kids(Orphans.begin() + OrphanBase, Orphans.end());
-        const StrId text = Terms.InternStr(Src.substr(from, to - from));
-        return Node(Kind::Hole, 0, 0, text, kids, from, to);
+        const std::vector<Built> kids(Orphans.begin() + first_orphan, Orphans.end());
+        return Node(Kind::Hole, 0, 0, Terms.InternStr(Src.substr(from, to - from)), kids, from, to);
     }
 
     template<class Stop, class Item> void ParseItems(std::vector<Built> &out, Stop stop, Item item) {
         while (!At(Tok::Eof) && !stop()) {
             const uint32_t before = Cur;
-            {
-                const ItemGuard guard(*this);
-                try {
-                    item();
-                } catch (const ParseError &) { out.push_back(MakeHole()); }
-            }
+            const size_t orphans = Orphans.size();
+            try {
+                item();
+            } catch (const ParseError &) { out.push_back(MakeHole(orphans)); }
             if (Cur == before) Bump();
         }
     }
@@ -288,17 +271,9 @@ struct Parser {
     }
 
     uint16_t ParseVariants() {
-        uint16_t v = 0;
-        for (;;) {
-            switch (Peek()) {
-                case Tok::FloatMode: v |= Single; break;
-                case Tok::DoubleMode: v |= Double; break;
-                case Tok::QuadMode: v |= Quad; break;
-                case Tok::FixedPointMode: v |= FixedPoint; break;
-                default: return v;
-            }
-            Bump();
-        }
+        uint16_t variants = 0;
+        for (; Peek() >= Tok::FloatMode && Peek() <= Tok::FixedPointMode; Bump()) variants |= VariantOf(Peek());
+        return variants;
     }
 
     void ParseStatement(std::vector<Built> &out) {
@@ -311,7 +286,7 @@ struct Parser {
                 const StrId spec = ExpectLexeme(Tok::String);
                 Expect(Tok::RPar);
                 Expect(Tok::EndDef);
-                out.push_back(Node(Kind::Import, 0, variants, spec, {}, begin, LastEnd));
+                out.push_back(Node(Kind::Import, 0, variants, spec, {}, begin));
                 return;
             }
             case Tok::Declare: {
@@ -321,12 +296,12 @@ struct Parser {
                     const Built key = LeafHere(Kind::Str);
                     const Built value = ExpectLeaf(Tok::String, Kind::Str);
                     Expect(Tok::EndDef);
-                    out.push_back(Node(Kind::DeclareDef, 0, variants, name, {key, value}, begin, LastEnd));
+                    out.push_back(Node(Kind::DeclareDef, 0, variants, name, {key, value}, begin));
                     return;
                 }
                 const Built value = ExpectLeaf(Tok::String, Kind::Str);
                 Expect(Tok::EndDef);
-                out.push_back(Node(Kind::Declare, 0, variants, name, {value}, begin, LastEnd));
+                out.push_back(Node(Kind::Declare, 0, variants, name, {value}, begin));
                 return;
             }
             case Tok::BDoc: out.push_back(ParseMdoc(variants)); return;
@@ -339,22 +314,17 @@ struct Parser {
     void ParseDefinitionInto(std::vector<Built> &out, uint32_t begin, uint16_t variants) {
         StrId name = 0;
         std::vector<Built> clauses{ParseClause(name)};
-        const uint32_t first = begin;
-        uint32_t end = LastEnd;
-        while (!At(Tok::Eof) && SameNameClauseAhead(name, variants)) {
-            const ItemGuard item(*this);
+        while (SameNameClauseAhead(name, variants)) {
             ParseVariants();
-            StrId again = 0;
-            clauses.push_back(ParseClause(again));
-            end = LastEnd;
+            clauses.push_back(ParseClause(name));
         }
-        out.push_back(Node(Kind::Definition, 0, variants, name, clauses, first, end));
+        out.push_back(Node(Kind::Definition, 0, variants, name, clauses, begin));
     }
 
     bool SameNameClauseAhead(StrId name, uint16_t variants) {
         const uint32_t saved_cur = Cur, saved_end = LastEnd;
         const uint16_t v = ParseVariants();
-        const bool match = v == variants && At(Tok::Ident) && Terms.Str(name) == Text() && (PeekAhead(1) == Tok::LPar || PeekAhead(1) == Tok::Def);
+        const bool match = v == variants && At(Tok::Ident) && Terms.Str(name) == Text() && (PeekNext() == Tok::LPar || PeekNext() == Tok::Def);
         Cur = saved_cur;
         // Restore LastEnd so lookahead cannot extend later spans.
         LastEnd = saved_end;
@@ -366,11 +336,7 @@ struct Parser {
         const uint32_t begin = Begin();
         name = ExpectLexeme(Tok::Ident);
         std::vector<Built> kids;
-        if (Accept(Tok::LPar)) {
-            const FrameGuard g(*this, Frame::ArgList);
-            ParseArgListInto(kids);
-            Expect(Tok::RPar);
-        }
+        if (Accept(Tok::LPar)) ParseArgsInto(kids);
         Expect(Tok::Def);
         kids.push_back(ParseExpr(0, Level::Expression));
         Expect(Tok::EndDef);
@@ -387,6 +353,7 @@ struct Parser {
                 ParseDefinitionInto(out, begin, variants);
             }
         );
+        Expect(terminator);
     }
 
     void ParseRecListInto(std::vector<Built> &out) {
@@ -400,7 +367,7 @@ struct Parser {
                 Expect(Tok::Def);
                 const Built body = ParseExpr(0, Level::Expression);
                 Expect(Tok::EndDef);
-                out.push_back(Node(Kind::RecDef, 0, 0, name, {body}, begin, LastEnd));
+                out.push_back(Node(Kind::RecDef, 0, 0, name, {body}, begin));
             }
         );
     }
@@ -415,9 +382,9 @@ struct Parser {
                 case Tok::BEqn: parts.push_back(ParseMdocExpr(Kind::MdocEquation, Tok::EEqn)); break;
                 case Tok::BDgm: parts.push_back(ParseMdocExpr(Kind::MdocDiagram, Tok::EDgm)); break;
                 case Tok::Notice: {
-                    const uint32_t b = Begin(), e = End();
+                    const uint32_t b = Begin();
                     Bump();
-                    parts.push_back(Node(Kind::MdocNotice, 0, 0, 0, {}, b, e));
+                    parts.push_back(Leaf(Kind::MdocNotice, 0, b));
                     break;
                 }
                 case Tok::BLst: parts.push_back(ParseMdocListing()); break;
@@ -426,14 +393,14 @@ struct Parser {
                     Bump();
                     const StrId name = ExpectLexeme(Tok::Ident);
                     Expect(Tok::EMetadata);
-                    parts.push_back(Node(Kind::MdocMetadata, 0, 0, name, {}, b, LastEnd));
+                    parts.push_back(Node(Kind::MdocMetadata, 0, 0, name, {}, b));
                     break;
                 }
                 default: Fail();
             }
         }
         Expect(Tok::EDoc);
-        return Node(Kind::MdocBlock, 0, variants, 0, parts, begin, LastEnd);
+        return Node(Kind::MdocBlock, 0, variants, 0, parts, begin);
     }
 
     Built ParseMdocExpr(Kind k, Tok closer) {
@@ -441,7 +408,7 @@ struct Parser {
         Bump();
         const Built e = ParseExpr(0, Level::Expression);
         Expect(closer);
-        return Node(k, 0, 0, 0, {e}, begin, LastEnd);
+        return Node(k, 0, 0, 0, {e}, begin);
     }
 
     Built ParseMdocListing() {
@@ -449,38 +416,19 @@ struct Parser {
         Expect(Tok::BLst);
         uint8_t form = 0;
         while (!At(Tok::Eof) && !At(Tok::ELst)) {
-            uint8_t value_bit = 0, set_bit = 0;
-            switch (Peek()) {
-                case Tok::LstDependencies:
-                    value_bit = LstDependencies;
-                    set_bit = LstDependenciesSet;
-                    break;
-                case Tok::LstMdoctags:
-                    value_bit = LstMdoctags;
-                    set_bit = LstMdoctagsSet;
-                    break;
-                case Tok::LstDistributed:
-                    value_bit = LstDistributed;
-                    set_bit = LstDistributedSet;
-                    break;
-                default: FailWith(Code::SynBadListingAttribute);
-            }
+            const int attribute = int(Peek()) - int(Tok::LstDependencies);
+            if (attribute < 0 || attribute > 2) FailWith(Code::SynBadListingAttribute);
             Bump();
             Expect(Tok::LstEq);
             Expect(Tok::LstQ);
-            if (At(Tok::LstTrue)) {
-                form |= value_bit;
-            } else if (!At(Tok::LstFalse)) {
-                Fail();
-            } else {
-                form &= uint8_t(~value_bit);
-            }
+            form = uint8_t((form | ListingSet(attribute)) & ~ListingValue(attribute));
+            if (At(Tok::LstTrue)) form |= ListingValue(attribute);
+            else if (!At(Tok::LstFalse)) Fail();
             Bump();
             Expect(Tok::LstQ);
-            form |= set_bit;
         }
         Expect(Tok::ELst);
-        return Node(Kind::MdocListing, form, 0, 0, {}, begin, LastEnd);
+        return Node(Kind::MdocListing, form, 0, 0, {}, begin);
     }
 
     Built ParseExpr(uint16_t min_bp, Level level) {
@@ -490,81 +438,43 @@ struct Parser {
         for (;;) {
             const Tok t = Peek();
             const OpRow &row = RowOf(t);
-            if (row.Level == 0) break;
-            if (level == Level::Argument && (t == Tok::Par || t == Tok::With || t == Tok::LetRec)) break;
-            if (LeftBp(row) <= min_bp) break;
+            if (row.Level == 0 || !Fits(row, level) || LeftBp(row) <= min_bp) break;
             lhs = ParseLed(lhs, t, row, level, begin);
         }
         return lhs;
     }
 
     Built ParseLed(Built lhs, Tok t, const OpRow &row, Level level, uint32_t begin) {
-        switch (row.Shape) {
-            case OpShape::Infix: {
-                const uint8_t form = row.Kind == Kind::Merge ? uint8_t(Text() == "+>" ? MergeSpelling::Plus : MergeSpelling::Colon) : 0;
-                const uint32_t payload = row.Kind == Kind::BinOp ? uint32_t(t) : 0;
-                Bump();
-                const Built rhs = ParseExpr(RightBp(row), level);
-                return Node(row.Kind, form, 0, payload, {lhs, rhs}, begin, LastEnd);
-            }
-            case OpShape::Postfix: return ParsePostfix(lhs, t, begin);
-            case OpShape::Suffix: return ParseSuffix(lhs, t, begin);
-        }
-        Fail();
-    }
-
-    Built ParsePostfix(Built lhs, Tok t, uint32_t begin) {
-        switch (t) {
-            case Tok::Delay1: {
-                Bump();
-                return Node(Kind::Delay1, {lhs}, begin);
-            }
-            case Tok::Dot: {
-                Bump();
-                const StrId name = ExpectLexeme(Tok::Ident);
-                return Node(Kind::Access, 0, 0, name, {lhs}, begin, LastEnd);
-            }
-            case Tok::LPar: {
-                Bump();
-                std::vector<Built> kids{lhs};
-                {
-                    const FrameGuard g(*this, Frame::ArgList);
-                    ParseArgListInto(kids);
-                }
-                Expect(Tok::RPar);
-                return Node(Kind::Apply, kids, begin);
-            }
-            case Tok::LCroc: {
-                Bump();
-                std::vector<Built> kids{lhs};
-                ParseDefListInto(kids, Tok::RCroc);
-                Expect(Tok::RCroc);
-                return Node(Kind::ModifLocalDef, kids, begin);
-            }
-            default: Fail();
-        }
-    }
-
-    Built ParseSuffix(Built lhs, Tok t, uint32_t begin) {
+        const uint8_t form = row.Kind == Kind::Merge ? uint8_t(Text() == "+>" ? MergeSpelling::Plus : MergeSpelling::Colon) : 0;
         Bump();
-        Expect(Tok::LBraq);
-        std::vector<Built> kids{lhs};
-        if (t == Tok::With) {
-            ParseDefListInto(kids, Tok::RBraq);
-            Expect(Tok::RBraq);
-            return Node(Kind::With, kids, begin);
+        if (row.Shape == OpShape::Infix) {
+            const Built rhs = ParseExpr(RightBp(row), level);
+            return Node(row.Kind, form, 0, row.Kind == Kind::BinOp ? uint32_t(t) : 0, {lhs, rhs}, begin);
         }
-        ParseRecListInto(kids);
-        if (Accept(Tok::Where)) ParseDefListInto(kids, Tok::RBraq);
-        Expect(Tok::RBraq);
-        return Node(Kind::LetRec, kids, begin);
+        StrId member = 0;
+        std::vector<Built> kids{lhs};
+        if (row.Shape == OpShape::Suffix) Expect(Tok::LBraq);
+        switch (row.Kind) {
+            case Kind::Access: member = ExpectLexeme(Tok::Ident); break;
+            case Kind::Apply: ParseArgsInto(kids); break;
+            case Kind::ModifLocalDef: ParseDefListInto(kids, Tok::RCroc); break;
+            case Kind::With: ParseDefListInto(kids, Tok::RBraq); break;
+            case Kind::LetRec:
+                ParseRecListInto(kids);
+                if (Accept(Tok::Where)) ParseDefListInto(kids, Tok::RBraq);
+                else Expect(Tok::RBraq);
+                break;
+            default: break;
+        }
+        return Node(row.Kind, 0, 0, member, kids, begin);
     }
 
-    void ParseArgListInto(std::vector<Built> &out) {
-        for (;;) {
-            out.push_back(ParseExpr(0, Level::Argument));
-            if (!Accept(Tok::Par)) return;
-        }
+    // Parse arguments or patterns up to and including the closing parenthesis.
+    void ParseArgsInto(std::vector<Built> &out) {
+        const FrameGuard g(*this, Frame::ArgList);
+        do out.push_back(ParseExpr(0, Level::Argument));
+        while (Accept(Tok::Par));
+        Expect(Tok::RPar);
     }
 
     Built ParsePrimary() {
@@ -576,13 +486,12 @@ struct Parser {
             // Treat bare minus as a primitive unless followed by a literal or identifier.
             case Tok::Add:
             case Tok::Sub: {
-                const Tok next = PeekAhead(1);
+                const Tok next = PeekNext();
                 if (next == Tok::Int || next == Tok::Float) return SignedLiteral(begin, next);
                 if (t == Tok::Sub && next == Tok::Ident) {
                     Bump();
-                    const uint32_t end = End();
                     const StrId name = ExpectLexeme(Tok::Ident);
-                    return Leaf(Kind::NegIdent, name, begin, end);
+                    return Leaf(Kind::NegIdent, name, begin);
                 }
                 return PrimHere();
             }
@@ -601,17 +510,6 @@ struct Parser {
             case Tok::FFunction: return ParseFFun(begin);
             case Tok::FConstant:
             case Tok::FVariable: return ParseForeignValue(begin, t);
-            case Tok::Component:
-            case Tok::Library:
-            case Tok::Button:
-            case Tok::Checkbox: {
-                Bump();
-                Expect(Tok::LPar);
-                const StrId s = ExpectLexeme(Tok::String);
-                Expect(Tok::RPar);
-                const Kind k = t == Tok::Component ? Kind::Component : t == Tok::Library ? Kind::Library : t == Tok::Button ? Kind::Button : Kind::Checkbox;
-                return Leaf(k, s, begin, LastEnd);
-            }
             case Tok::Environment: {
                 Bump();
                 Expect(Tok::LBraq);
@@ -625,40 +523,28 @@ struct Parser {
             }
             case Tok::Waveform: return ParseWaveform(begin);
             case Tok::Route: return ParseRoute(begin);
-            case Tok::VSlider:
-            case Tok::HSlider:
-            case Tok::NEntry: return ParseNumericWidget(begin, t);
-            case Tok::VBargraph:
-            case Tok::HBargraph: return ParseBargraph(begin, t);
-            case Tok::VGroup:
-            case Tok::HGroup:
-            case Tok::TGroup: return ParseGroup(begin, t);
-            case Tok::Soundfile: return ParseLabeled(begin, Kind::SoundfileBox, 0, 1);
-            case Tok::IPar:
-            case Tok::ISeq:
-            case Tok::ISum:
-            case Tok::IProd: return ParseIterate(begin, t);
             case Tok::Inputs:
             case Tok::Outputs: {
                 Bump();
                 Expect(Tok::LPar);
                 const Built e = ParseExpr(0, Level::Expression);
                 Expect(Tok::RPar);
-                return Node(t == Tok::Inputs ? Kind::Inputs : Kind::Outputs, {e}, begin);
+                return Node(t == Tok::Inputs ? Kind::Inputs : Kind::Outputs, 0, 0, 0, {e}, begin);
             }
             default: break;
         }
+        if (const CallRow *call = CallOf(t)) return ParseCall(*call, t, begin);
         return PrimHere();
     }
 
     Built PrimHere() {
-        const uint32_t b = Begin(), e = End();
+        const uint32_t begin = Begin();
         const Tok t = Peek();
         const Prim p = PrimForToken(t);
         if (p == Prim::Count_) Fail();
         const auto form = uint8_t(t == Tok::PowFun ? PowSpelling::Fun : PowSpelling::Caret);
         Bump();
-        return Node(Kind::Prim, form, 0, uint32_t(p), {}, b, e);
+        return Node(Kind::Prim, form, 0, uint32_t(p), {}, begin);
     }
 
     // Store binding parameters as Str.
@@ -666,10 +552,8 @@ struct Parser {
         Bump();
         Expect(Tok::LPar);
         std::vector<Built> kids;
-        for (;;) {
-            kids.push_back(ExpectLeaf(Tok::Ident, Kind::Str));
-            if (!Accept(Tok::Par)) break;
-        }
+        do kids.push_back(ExpectLeaf(Tok::Ident, Kind::Str));
+        while (Accept(Tok::Par));
         Expect(Tok::RPar);
         Expect(Tok::Dot);
         Expect(Tok::LPar);
@@ -681,14 +565,13 @@ struct Parser {
     Built ParseModulation(uint32_t begin) {
         Bump();
         std::vector<Built> kids;
-        for (;;) {
+        do {
             const uint32_t mb = Begin();
             const StrId name = ExpectLexeme(Tok::String);
             std::vector<Built> value;
             if (Accept(Tok::Seq)) value.push_back(ParseExpr(0, Level::Argument));
-            kids.push_back(Node(Kind::Modulator, 0, 0, name, value, mb, LastEnd));
-            if (!Accept(Tok::Par)) break;
-        }
+            kids.push_back(Node(Kind::Modulator, 0, 0, name, value, mb));
+        } while (Accept(Tok::Par));
         Expect(Tok::LApply);
         kids.push_back(ParseExpr(0, Level::Expression));
         Expect(Tok::RCroc);
@@ -712,11 +595,7 @@ struct Parser {
         const uint32_t begin = Begin();
         Expect(Tok::LPar);
         std::vector<Built> kids;
-        {
-            const FrameGuard g(*this, Frame::ArgList);
-            ParseArgListInto(kids);
-        }
-        Expect(Tok::RPar);
+        ParseArgsInto(kids);
         Expect(Tok::Arrow);
         kids.push_back(ParseExpr(0, Level::Expression));
         Expect(Tok::EndDef);
@@ -728,18 +607,14 @@ struct Parser {
         Expect(Tok::LPar);
         std::vector<Built> kids;
         kids.push_back(ExpectTypeName(/*allow_any=*/false)); // return type
-        for (;;) {
-            kids.push_back(ExpectLeaf(Tok::Ident, Kind::Str));
-            if (!Accept(Tok::Or)) break;
-        }
+        do kids.push_back(ExpectLeaf(Tok::Ident, Kind::Str));
+        while (Accept(Tok::Or));
         const auto name_count = uint8_t(kids.size() - 1);
         if (name_count > 4) Fail();
         Expect(Tok::LPar);
         if (!At(Tok::RPar)) {
-            for (;;) {
-                kids.push_back(ExpectTypeName(/*allow_any=*/true));
-                if (!Accept(Tok::Par)) break;
-            }
+            do kids.push_back(ExpectTypeName(/*allow_any=*/true));
+            while (Accept(Tok::Par));
         }
         Expect(Tok::RPar);
         Expect(Tok::Par);
@@ -747,7 +622,7 @@ struct Parser {
         Expect(Tok::Par);
         kids.push_back(ExpectLeaf(Tok::String, Kind::Str));
         Expect(Tok::RPar);
-        return Node(Kind::FFun, name_count, 0, 0, kids, begin, LastEnd);
+        return Node(Kind::FFun, name_count, 0, 0, kids, begin);
     }
 
     Built ExpectTypeName(bool allow_any) {
@@ -769,17 +644,15 @@ struct Parser {
         Expect(Tok::Par);
         const Built include = ExpectFString();
         Expect(Tok::RPar);
-        return Node(t == Tok::FConstant ? Kind::FConst : Kind::FVar, type, 0, name, {include}, begin, LastEnd);
+        return Node(t == Tok::FConstant ? Kind::FConst : Kind::FVar, type, 0, name, {include}, begin);
     }
 
     Built ParseWaveform(uint32_t begin) {
         Bump();
         Expect(Tok::LBraq);
         std::vector<Built> kids;
-        for (;;) {
-            kids.push_back(ParseNumber());
-            if (!Accept(Tok::Par)) break;
-        }
+        do kids.push_back(ParseNumber());
+        while (Accept(Tok::Par));
         Expect(Tok::RBraq);
         return Node(Kind::Waveform, kids, begin);
     }
@@ -787,7 +660,7 @@ struct Parser {
     Built ParseNumber() {
         const uint32_t begin = Begin();
         if (At(Tok::Add) || At(Tok::Sub)) {
-            const Tok next = PeekAhead(1);
+            const Tok next = PeekNext();
             if (next != Tok::Int && next != Tok::Float) Fail();
             return SignedLiteral(begin, next);
         }
@@ -799,11 +672,10 @@ struct Parser {
     Built SignedLiteral(uint32_t begin, Tok next) {
         const char sign = At(Tok::Sub) ? '-' : '+';
         Bump();
-        const uint32_t end = End();
         // The lexeme is the sign and the digits, without the whitespace and comments between them.
-        const StrId lex = Terms.InternStr(sign + std::string(Src.substr(Begin(), end - Begin())));
+        const StrId lex = Terms.InternStr(sign + std::string(Text()));
         Bump();
-        return Leaf(next == Tok::Int ? Kind::Int : Kind::Real, lex, begin, end);
+        return Leaf(next == Tok::Int ? Kind::Int : Kind::Real, lex, begin);
     }
 
     Built ParseRoute(uint32_t begin) {
@@ -818,52 +690,18 @@ struct Parser {
         return Node(Kind::Route, kids, begin);
     }
 
-    Built ParseLabeled(uint32_t begin, Kind k, uint8_t form, int args) {
+    // Parse `keyword(name, arguments...)`.
+    Built ParseCall(const CallRow &call, Tok t, uint32_t begin) {
         Bump();
         Expect(Tok::LPar);
-        const StrId label = ExpectLexeme(Tok::String);
+        const StrId name = ExpectLexeme(call.Name);
         std::vector<Built> kids;
-        for (int i = 0; i < args; ++i) {
+        for (size_t i = 0; i < call.Args; ++i) {
             Expect(Tok::Par);
-            kids.push_back(ParseExpr(0, Level::Argument));
+            kids.push_back(ParseExpr(0, call.LevelOf(i)));
         }
         Expect(Tok::RPar);
-        return Node(k, form, 0, label, kids, begin, LastEnd);
-    }
-
-    Built ParseNumericWidget(uint32_t begin, Tok t) {
-        const auto kind = uint8_t(t == Tok::VSlider ? WidgetKind::VSlider : t == Tok::HSlider ? WidgetKind::HSlider : WidgetKind::NEntry);
-        return ParseLabeled(begin, Kind::NumericWidget, kind, 4);
-    }
-
-    Built ParseBargraph(uint32_t begin, Tok t) {
-        const auto kind = uint8_t(t == Tok::VBargraph ? BargraphKind::VBargraph : BargraphKind::HBargraph);
-        return ParseLabeled(begin, Kind::Bargraph, kind, 2);
-    }
-
-    Built ParseGroup(uint32_t begin, Tok t) {
-        Bump();
-        Expect(Tok::LPar);
-        const StrId label = ExpectLexeme(Tok::String);
-        Expect(Tok::Par);
-        const Built body = ParseExpr(0, Level::Expression);
-        Expect(Tok::RPar);
-        const auto kind = uint8_t(t == Tok::VGroup ? GroupKind::VGroup : t == Tok::HGroup ? GroupKind::HGroup : GroupKind::TGroup);
-        return Node(Kind::Group, kind, 0, label, {body}, begin, LastEnd);
-    }
-
-    Built ParseIterate(uint32_t begin, Tok t) {
-        Bump();
-        Expect(Tok::LPar);
-        const StrId var = ExpectLexeme(Tok::Ident);
-        Expect(Tok::Par);
-        std::vector<Built> kids;
-        kids.push_back(ParseExpr(0, Level::Argument));
-        Expect(Tok::Par);
-        kids.push_back(ParseExpr(0, Level::Expression));
-        Expect(Tok::RPar);
-        const auto kind = uint8_t(t == Tok::IPar ? IterKind::Par : t == Tok::ISeq ? IterKind::Seq : t == Tok::ISum ? IterKind::Sum : IterKind::Prod);
-        return Node(Kind::Iterate, kind, 0, var, kids, begin, LastEnd);
+        return Node(call.Kind, uint8_t(int(t) - int(call.First)), 0, name, kids, begin);
     }
 };
 

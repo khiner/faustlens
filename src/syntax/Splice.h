@@ -31,6 +31,13 @@ struct SpliceContext {
     std::vector<Ctx> Ctxs;
     std::vector<uint32_t> LineStarts;
     std::unordered_map<ValueId, std::vector<RefId>> ByValue;
+    // The text between the operands of each infix operator and the arguments of each route, in source order.
+    struct Gap {
+        uint32_t Begin, End;
+        uint32_t Lead; // where the right operand's own comments begin
+        ValueId Of;
+    };
+    std::vector<Gap> Gaps;
 
     SpliceContext(const faustlens::Terms &, std::string_view src, const RefTree &, const TokenVector &);
 
@@ -39,9 +46,14 @@ struct SpliceContext {
 
     // Keep replacements within the target outer span.
     EditScript Splice(RefId target, ValueId new_root) const;
-    EditScript Splice(RefId target, ValueId new_root, const Ctx &ctx0) const;
     // Use explicit links to retain, relocate, or copy source occurrences.
+    // An operator that already follows an operand keeps its text, and a new one is spaced like its neighbours.
     EditScript Splice(const Edit &) const;
+
+    uint32_t LeadOf(const Gap &) const;
+    // Return the gap that begins or ends at this offset, or null.
+    const Gap *GapFrom(uint32_t begin) const;
+    const Gap *GapTo(uint32_t end) const;
 
     // Return matching refs sorted by OuterBegin, or null.
     const std::vector<RefId> *Claims(ValueId) const;

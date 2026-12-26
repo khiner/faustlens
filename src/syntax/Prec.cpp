@@ -1,5 +1,6 @@
 #include "syntax/Prec.h"
 
+#include <algorithm>
 #include <array>
 
 namespace faustlens {
@@ -35,6 +36,18 @@ constexpr std::array<OpRow, size_t(Kind::Count_)> KindOps = [] {
     return t;
 }();
 
+constexpr CallRow Calls[] = {
+    {Kind::Component, Tok::Component, 1, 0},
+    {Kind::Library, Tok::Library, 1, 0},
+    {Kind::Button, Tok::Button, 1, 0},
+    {Kind::Checkbox, Tok::Checkbox, 1, 0},
+    {Kind::NumericWidget, Tok::VSlider, 3, 4},
+    {Kind::Bargraph, Tok::VBargraph, 2, 2},
+    {Kind::SoundfileBox, Tok::Soundfile, 1, 1},
+    {Kind::Group, Tok::VGroup, 3, 1, Tok::String, Level::Expression},
+    {Kind::Iterate, Tok::ISeq, 4, 2, Tok::Ident, Level::Expression},
+};
+
 } // namespace
 
 const OpRow &RowOf(Tok t) { return Ops[size_t(t)]; }
@@ -47,14 +60,14 @@ const OpRow &RowOf(const Terms &terms, ValueId v) {
     return RowOf(k);
 }
 
-uint8_t PrecOf(const Terms &terms, ValueId v) {
-    const uint8_t level = RowOf(terms, v).Level;
-    return level == 0 ? PrimitiveLevel : level;
+const CallRow *CallOf(Tok t) {
+    const auto at = std::ranges::find_if(Calls, [&](const CallRow &c) { return t >= c.First && int(t) < int(c.First) + c.Forms; });
+    return at == std::end(Calls) ? nullptr : at;
 }
 
-bool ExcludedFromArgument(const Terms &terms, ValueId v) {
-    const Kind k = terms.KindOf(v);
-    return k == Kind::Par || k == Kind::With || k == Kind::LetRec;
+const CallRow *CallOf(Kind k) {
+    const auto at = std::ranges::find(Calls, k, &CallRow::Kind);
+    return at == std::end(Calls) ? nullptr : at;
 }
 
 } // namespace faustlens

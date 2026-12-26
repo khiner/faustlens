@@ -9,7 +9,7 @@
 #include "doctest.h"
 
 #include <format>
-#include <set>
+#include <ranges>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -20,26 +20,11 @@ using namespace faustlens::test;
 
 namespace {
 
-bool HoleFree(const Terms &t, ValueId root) {
-    std::set<ValueId> seen;
-    std::vector<ValueId> stack{root};
-    while (!stack.empty()) {
-        const ValueId v = stack.back();
-        stack.pop_back();
-        if (t.KindOf(v) == Kind::Hole) return false;
-        if (!seen.insert(v).second) continue;
-        for (const ValueId c : t.Children(v)) stack.push_back(c);
-    }
-    return true;
-}
-
-ValueId ReplaceAt(Terms &t, ValueId root, std::span<const uint32_t> path, size_t depth, ValueId replacement) {
-    if (depth == path.size()) return replacement;
-    const TermValue n = t.Get(root); // Copy before recursive interning can grow Values.
-    const Kind kind = t.KindOf(root);
-    std::vector<ValueId> kids(t.Children(root).begin(), t.Children(root).end());
-    kids[path[depth]] = ReplaceAt(t, kids[path[depth]], path, depth + 1, replacement);
-    return t.Make(kind, n.Form, n.Variants, n.Payload, kids);
+ValueId ReplaceAt(Terms &t, ValueId root, std::span<const uint32_t> path, ValueId replacement) {
+    if (path.empty()) return replacement;
+    auto kids = t.Children(root) | std::ranges::to<std::vector>();
+    kids[path[0]] = ReplaceAt(t, kids[path[0]], path.subspan(1), replacement);
+    return t.Rebuild(root, kids);
 }
 
 struct LiteralFinder {
@@ -72,86 +57,40 @@ struct LiteralFinder {
 
 } // namespace
 
-TEST_CASE("token coverage over the whole corpus") {
-    size_t files = 0;
+TEST_CASE("the corpus is covered by tokens, parses and round-trips, but for the pinned rejections") {
+    size_t files = 0, accepted = 0;
     for (const CorpusFile &f : WholeCorpus()) {
         INFO(f.Relative);
-        CheckTiling(f.Text);
         ++files;
-    }
-    MESSAGE("token coverage over ", files, " files");
-    CHECK(files == 689);
-}
-
-TEST_CASE("the corpus parses, and the pinned rejections are rejected") {
-    int accepted = 0, rejected = 0;
-    std::vector<std::string> unexpected_rejections, unexpected_accepts;
-    for (const CorpusFile &f : WholeCorpus()) {
-        Terms terms;
-        const ParseResult r = Parse(terms, f.Text);
-        const bool ok = r.Diags.empty();
+        CheckTiling(f.Text);
         if (IsPinnedRejection(f.Relative)) {
-            if (ok) unexpected_accepts.push_back(f.Relative);
-            ++rejected;
+            CHECK_FALSE(Accepts(f.Text));
             continue;
         }
-        if (!ok) {
-            unexpected_rejections.push_back(std::format("{}: {} at {}", f.Relative, CodeName(r.Diags[0].Code), r.Diags[0].Begin));
-        } else {
-            ++accepted;
-        }
+        ++accepted;
+        CheckPutGet(f.Text);
     }
-    for (const std::string &s : unexpected_rejections) MESSAGE("rejected: ", s);
-    for (const std::string &s : unexpected_accepts) MESSAGE("wrongly accepted: ", s);
-    CHECK(unexpected_rejections.empty());
-    CHECK(unexpected_accepts.empty());
-    MESSAGE("accepted ", accepted, ", pinned rejections ", rejected);
+    CHECK(files == 689);
     CHECK(accepted == 665);
-    CHECK(rejected == 24);
-}
-
-TEST_CASE("printer round trips over the whole corpus") {
-    std::vector<std::string> failures;
-    size_t checked = 0;
-    for (const CorpusFile &f : WholeCorpus()) {
-        Terms terms;
-        const ParseResult a = Parse(terms, f.Text);
-        // Exclude recovery holes from isolated print/reparse checks because recovery depends on surrounding syntax.
-        if (!a.Diags.empty() || !HoleFree(terms, a.Root)) continue;
-        ++checked;
-        const std::string printed = PrintTerm(terms, a.Root);
-        const ParseResult b = Parse(terms, printed);
-        if (!b.Diags.empty()) {
-            failures.push_back(std::format("{}: reprint does not parse ({})", f.Relative, CodeName(b.Diags[0].Code)));
-        } else if (a.Root != b.Root) {
-            failures.push_back(f.Relative + ": reprint parses to a different value");
-        }
-    }
-    for (const std::string &s : failures) MESSAGE(s);
-    MESSAGE("printer round trips over ", checked, " files");
-    CHECK(failures.empty());
 }
 
 TEST_CASE("Hippocraticness: an identity edit at every ref is byte-identical") {
-    std::vector<std::string> failures;
     size_t refs = 0;
     for (const CorpusFile &f : WholeCorpus()) {
-        Loaded l(f);
+        const Loaded l(f);
         if (!l.R.Diags.empty()) continue;
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i) {
             ++refs;
-            if (l.Ctx->Splice(i, l.R.Refs.Refs[i].ValueId).empty()) continue;
-            failures.push_back(std::format("{} ref {} ({})", f.Relative, i, KindName(l.Terms.KindOf(l.R.Refs.Refs[i].ValueId))));
+            if (l.Ctx->Splice(i, l.Ed->ValueOf(i)).empty()) continue;
+            FAIL_CHECK(f.Relative, " ref ", i, " (", KindName(l.Ed->KindAt(i)), ")");
             break;
         }
     }
-    for (const std::string &s : failures) MESSAGE(s);
     MESSAGE("identity edits at ", refs, " refs");
-    CHECK(failures.empty());
 }
 
 TEST_CASE("Retentiveness: a changed literal leaves every other node's bytes alone") {
-    const Merged m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
+    const Sweep m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
         LiteralFinder literals{l.Terms};
         const ValueId replacement = l.Terms.MakeLeaf(Kind::Int, l.Terms.InternStr("987654"));
         struct Rewrite {
@@ -165,7 +104,7 @@ TEST_CASE("Retentiveness: a changed literal leaves every other node's bytes alon
             auto it = rewrites.find(t.ValueId);
             if (it == rewrites.end()) {
                 Rewrite made{t.ValueId, {}};
-                if (literals.Path(t.ValueId, made.Path)) made.Value = ReplaceAt(l.Terms, t.ValueId, made.Path, 0, replacement);
+                if (literals.Path(t.ValueId, made.Path)) made.Value = ReplaceAt(l.Terms, t.ValueId, made.Path, replacement);
                 it = rewrites.emplace(t.ValueId, std::move(made)).first;
             }
             const Rewrite &rw = it->second;
@@ -192,13 +131,11 @@ TEST_CASE("Retentiveness: a changed literal leaves every other node's bytes alon
             }
         }
     });
-    for (const std::string &s : m.Failures) MESSAGE(s);
-    MESSAGE("literal rewrites at ", m.A, " refs, ", m.B, " reparsed", ", skipping ", m.Skipped, " generated");
-    CHECK(m.Failures.empty());
+    Report(m, std::format("literal rewrites at {} refs, {} reparsed", m.A, m.B));
 }
 
 TEST_CASE("Retentiveness: an inserted stage keeps the comments under it") {
-    const Merged m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
+    const Sweep m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
         const ValueId probe = l.Terms.MakeLeaf(Kind::Ident, l.Terms.InternStr("fl_probe"));
         size_t budget = ReparseBudget;
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i) {
@@ -230,11 +167,11 @@ TEST_CASE("Retentiveness: an inserted stage keeps the comments under it") {
             }
         }
     });
-    Report(m, "stage insertions");
+    Report(m, std::format("stage insertions at {} refs, salvaging {} comments", m.A, m.B));
 }
 
 TEST_CASE("Retentiveness: rewriting to a value from outside the target stays inside it") {
-    const Merged m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
+    const Sweep m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
         if (l.R.Refs.Refs.size() < 4) return;
         // Choose text outside all edit targets from the first statement.
         const auto top = l.R.Refs.Children(0);
@@ -257,14 +194,11 @@ TEST_CASE("Retentiveness: rewriting to a value from outside the target stays ins
             ++sw.A;
         }
     });
-    for (const std::string &s : m.Failures) MESSAGE(s);
-    MESSAGE("out-of-target rewrites at ", m.A, " refs", ", skipping ", m.Skipped, " generated");
-    CHECK(m.Failures.empty());
+    Report(m, std::format("out-of-target rewrites at {} refs", m.A));
     CHECK(m.A > 1000);
 }
 
 TEST_CASE("identity splices after a structural edit") {
-    std::vector<std::string> failures;
     size_t files = 0;
     for (const CorpusFile &f : WholeCorpus()) {
         Loaded l(f);
@@ -276,7 +210,7 @@ TEST_CASE("identity splices after a structural edit") {
         for (RefId i = 0; i < l.R.Refs.Refs.size() && once.empty(); ++i) {
             std::vector<uint32_t> path;
             if (!literals.Path(l.R.Refs.Refs[i].ValueId, path)) continue;
-            const ValueId rewritten = ReplaceAt(l.Terms, l.R.Refs.Refs[i].ValueId, path, 0, replacement);
+            const ValueId rewritten = ReplaceAt(l.Terms, l.R.Refs.Refs[i].ValueId, path, replacement);
             if (rewritten == l.R.Refs.Refs[i].ValueId) continue;
             const EditScript script = l.Ctx->Splice(i, rewritten);
             if (!script.empty()) once = ApplyScript(f.Text, script);
@@ -287,17 +221,15 @@ TEST_CASE("identity splices after a structural edit") {
         Terms t2;
         const ParseResult r2 = Parse(t2, once);
         if (!r2.Diags.empty()) {
-            failures.push_back(f.Relative + ": spliced text does not parse");
+            FAIL_CHECK(f.Relative, ": spliced text does not parse");
             continue;
         }
         const SpliceContext c2(t2, once, r2.Refs, r2.Tokens);
         for (RefId k = 0; k < r2.Refs.Refs.size(); ++k) {
             if (c2.Splice(k, r2.Refs.Refs[k].ValueId).empty()) continue;
-            failures.push_back(std::format("{}: second splice at ref {} changed bytes", f.Relative, k));
+            FAIL_CHECK(f.Relative, ": second splice at ref ", k, " changed bytes");
             break;
         }
     }
-    for (const std::string &s : failures) MESSAGE(s);
     MESSAGE("identity splices over ", files, " edited files");
-    CHECK(failures.empty());
 }

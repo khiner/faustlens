@@ -2,7 +2,6 @@
 
 #include "syntax/Lexer.h"
 
-#include <array>
 #include <format>
 
 namespace faustlens {
@@ -24,12 +23,6 @@ uint8_t MinPrecFor(const OpRow &parent, Side side) {
     return uint8_t(parent.Level + (disfavoured ? 1 : 0));
 }
 
-constexpr std::array<std::string_view, 4> IterNames = {"par", "seq", "sum", "prod"};
-constexpr std::array<std::string_view, 3> WidgetNames = {"vslider", "hslider", "nentry"};
-constexpr std::array<std::string_view, 2> BargraphNames = {"vbargraph", "hbargraph"};
-constexpr std::array<std::string_view, 3> GroupNames = {"vgroup", "hgroup", "tgroup"};
-constexpr std::array<std::string_view, 2> FTypeNames = {"int", "float"};
-
 struct Printer {
     const Terms &T;
     Sink &Sink;
@@ -41,7 +34,8 @@ struct Printer {
             faustlens::Sink &Sink;
             ~Exit() { Sink.Leave(); }
         } exit{Sink};
-        const bool parens = NeedsParens(T, v, ctx);
+        const OpRow &row = RowOf(T, v);
+        const bool parens = row.Level != 0 && (row.Level < ctx.MinPrec || !Fits(row, ctx.Level));
         const bool grouped = parens || Sink.AlreadyGrouped(v);
         if (Sink.Retain(v, parens)) return;
         // Bound recursion for terms constructed by edits.
@@ -56,11 +50,12 @@ struct Printer {
     void P(std::string_view s) { Sink.Print(s); }
     void Lexeme(ValueId v) { P(T.Lexeme(v)); }
 
-    void Variants(uint16_t variants) {
-        if (variants & Single) P("singleprecision ");
-        if (variants & Double) P("doubleprecision ");
-        if (variants & Quad) P("quadprecision ");
-        if (variants & FixedPoint) P("fixedpointprecision ");
+    void Variants(uint32_t variants) {
+        for (const Tok t : {Tok::FloatMode, Tok::DoubleMode, Tok::QuadMode, Tok::FixedPointMode}) {
+            if (!(variants & VariantOf(t))) continue;
+            P(TokenText(t));
+            P(" ");
+        }
     }
     void Newline(uint32_t indent) {
         P("\n");
@@ -90,8 +85,17 @@ struct Printer {
         P("}");
     }
 
+    // Print binders or patterns, and what they apply to.
+    void Rule(std::string_view open, std::string_view arrow, std::string_view close, std::span<const ValueId> kids, const Ctx &binders) {
+        P(open);
+        CommaList(kids.first(kids.size() - 1), binders);
+        P(arrow);
+        Render(kids.back(), Fresh(Level::Expression, binders.Indent));
+        P(close);
+    }
+
     void Own(ValueId v, const Ctx &ctx) {
-        const TermValue &n = T.Get(v);
+        const Node &n = T.Get(v);
         const auto kids = T.Children(v);
         const uint32_t ind = ctx.Indent, inner = ctx.Indent + 4;
         switch (T.KindOf(v)) {
@@ -103,14 +107,14 @@ struct Printer {
                 return;
 
             case Kind::Import:
-                Variants(n.Variants);
+                Variants(n.Aux);
                 P("import(");
                 Lexeme(v);
                 P(");");
                 return;
             case Kind::Declare:
             case Kind::DeclareDef:
-                Variants(n.Variants);
+                Variants(n.Aux);
                 P("declare ");
                 Lexeme(v);
                 for (const ValueId k : kids) {
@@ -126,7 +130,7 @@ struct Printer {
                 for (uint32_t i = 0; i < kids.size(); ++i) {
                     if (i > 0) Newline(ind);
                     // Repeat the prefix so clauses merge after reparsing.
-                    Variants(n.Variants);
+                    Variants(n.Aux);
                     Render(kids[i], c);
                 }
                 return;
@@ -153,7 +157,7 @@ struct Printer {
                 return;
 
             case Kind::MdocBlock:
-                Variants(n.Variants);
+                Variants(n.Aux);
                 P("<mdoc>");
                 for (const ValueId k : kids) Render(k, ctx);
                 P("</mdoc>");
@@ -176,13 +180,10 @@ struct Printer {
             case Kind::MdocListing: {
                 P("<listing");
                 // Emit each quoted attribute atomically to preserve its token boundary.
-                const auto attr = [&](uint8_t set, uint8_t value, std::string_view key) {
-                    if (!(n.Form & set)) return;
-                    P(std::format(" {}=\"{}\"", key, (n.Form & value) ? "true" : "false"));
-                };
-                attr(LstDependenciesSet, LstDependencies, "dependencies");
-                attr(LstMdoctagsSet, LstMdoctags, "mdoctags");
-                attr(LstDistributedSet, LstDistributed, "distributed");
+                for (int i = 0; i < 3; ++i) {
+                    if (!(n.Form & ListingSet(i))) continue;
+                    P(std::format(" {}=\"{}\"", TokenText(Tok(int(Tok::LstDependencies) + i)), (n.Form & ListingValue(i)) ? "true" : "false"));
+                }
                 P("/>");
                 return;
             }
@@ -195,9 +196,11 @@ struct Printer {
             case Kind::BinOp: {
                 const OpRow &row = RowOf(T, v);
                 Render(kids[0], Operand(v, Side::Left, ctx));
-                if (row.Spaced) P(" ");
-                P(OperatorText(v));
-                if (row.Spaced) P(" ");
+                if (!Sink.Join(v)) {
+                    if (row.Spaced) P(" ");
+                    P(OperatorText(v));
+                    if (row.Spaced) P(" ");
+                }
                 Render(kids[1], Operand(v, Side::Right, ctx));
                 return;
             }
@@ -251,44 +254,16 @@ struct Printer {
                 P(".");
                 Lexeme(v);
                 return;
-            case Kind::Lambda:
-                P("\\(");
-                CommaList(kids.first(kids.size() - 1), ctx);
-                P(").(");
-                Render(kids.back(), Fresh(Level::Expression, ind));
-                P(")");
-                return;
+            case Kind::Lambda: Rule("\\(", ").(", ")", kids, ctx); return;
             case Kind::Case: Block("case {", kids, ind); return;
-            case Kind::Rule:
-                P("(");
-                CommaList(kids.first(kids.size() - 1), Fresh(Level::Argument, ind));
-                P(") => ");
-                Render(kids.back(), Fresh(Level::Expression, ind));
-                P(";");
-                return;
-            case Kind::Modulation:
-                P("[");
-                CommaList(kids.first(kids.size() - 1), ctx);
-                P(" -> ");
-                Render(kids.back(), Fresh(Level::Expression, ind));
-                P("]");
-                return;
+            case Kind::Rule: Rule("(", ") => ", ";", kids, Fresh(Level::Argument, ind)); return;
+            case Kind::Modulation: Rule("[", " -> ", "]", kids, ctx); return;
             case Kind::Modulator:
                 Lexeme(v);
                 if (!kids.empty()) {
                     P(": ");
                     Render(kids[0], Fresh(Level::Argument, ind));
                 }
-                return;
-            case Kind::Iterate:
-                P(IterNames[n.Form]);
-                P("(");
-                Lexeme(v);
-                P(",");
-                Render(kids[0], Fresh(Level::Argument, ind));
-                P(",");
-                Render(kids[1], Fresh(Level::Expression, ind));
-                P(")");
                 return;
             case Kind::Inputs:
             case Kind::Outputs:
@@ -297,12 +272,6 @@ struct Printer {
                 P(")");
                 return;
             case Kind::Environment: Block("environment {", kids, ind); return;
-            case Kind::Component:
-            case Kind::Library:
-                P(T.KindOf(v) == Kind::Component ? "component(" : "library(");
-                Lexeme(v);
-                P(")");
-                return;
             case Kind::Waveform:
                 P("waveform{");
                 CommaList(kids, Fresh(Level::Argument, ind));
@@ -311,10 +280,10 @@ struct Printer {
             case Kind::Route:
                 P("route(");
                 Render(kids[0], Fresh(Level::Argument, ind));
-                P(",");
+                if (!Sink.Join(v)) P(",");
                 Render(kids[1], Fresh(Level::Argument, ind));
                 if (kids.size() > 2) {
-                    P(",");
+                    if (!Sink.Join(v)) P(",");
                     Render(kids[2], Fresh(Level::Expression, ind));
                 }
                 P(")");
@@ -328,37 +297,8 @@ struct Printer {
             case Kind::Str: Lexeme(v); return;
             case Kind::Prim: P(n.Payload == uint32_t(Prim::Pow) && n.Form == uint8_t(PowSpelling::Fun) ? "pow" : PrimText(Prim(n.Payload))); return;
 
-            case Kind::Button:
-            case Kind::Checkbox:
-                P(T.KindOf(v) == Kind::Button ? "button(" : "checkbox(");
-                Lexeme(v);
-                P(")");
-                return;
-            case Kind::NumericWidget:
-            case Kind::Bargraph:
-            case Kind::SoundfileBox: {
-                P(T.KindOf(v) == Kind::NumericWidget ? WidgetNames[n.Form] : T.KindOf(v) == Kind::Bargraph ? BargraphNames[n.Form] : "soundfile");
-                P("(");
-                Lexeme(v);
-                for (const ValueId k : kids) {
-                    P(",");
-                    Render(k, Fresh(Level::Argument, ind));
-                }
-                P(")");
-                return;
-            }
-            case Kind::Group:
-                P(GroupNames[n.Form]);
-                P("(");
-                Lexeme(v);
-                P(",");
-                Render(kids[0], Fresh(Level::Expression, ind));
-                P(")");
-                return;
-
             case Kind::FFun: {
                 const uint32_t names = n.Form;
-                const auto total = uint32_t(kids.size());
                 P("ffunction(");
                 Render(kids[0], ctx);
                 P(" ");
@@ -367,21 +307,16 @@ struct Printer {
                     Render(kids[1 + i], ctx);
                 }
                 P("(");
-                for (uint32_t i = 1 + names; i + 2 < total; ++i) {
-                    if (i > 1 + names) P(",");
-                    Render(kids[i], ctx);
-                }
+                CommaList(kids.subspan(1 + names, kids.size() - names - 3), ctx);
                 P("),");
-                Render(kids[total - 2], ctx);
-                P(",");
-                Render(kids[total - 1], ctx);
+                CommaList(kids.last(2), ctx);
                 P(")");
                 return;
             }
             case Kind::FConst:
             case Kind::FVar:
                 P(T.KindOf(v) == Kind::FConst ? "fconstant(" : "fvariable(");
-                P(FTypeNames[n.Form]);
+                P(FType(n.Form) == FType::Int ? "int" : "float");
                 P(" ");
                 Lexeme(v);
                 P(",");
@@ -389,6 +324,26 @@ struct Printer {
                 P(")");
                 return;
 
+            case Kind::Component:
+            case Kind::Library:
+            case Kind::Button:
+            case Kind::Checkbox:
+            case Kind::NumericWidget:
+            case Kind::Bargraph:
+            case Kind::SoundfileBox:
+            case Kind::Group:
+            case Kind::Iterate: {
+                const CallRow &call = *CallOf(T.KindOf(v));
+                P(TokenText(Tok(int(call.First) + n.Form)));
+                P("(");
+                Lexeme(v);
+                for (size_t i = 0; i < kids.size(); ++i) {
+                    P(",");
+                    Render(kids[i], Fresh(call.LevelOf(i), ind));
+                }
+                P(")");
+                return;
+            }
             case Kind::Count_: break;
         }
     }
@@ -407,11 +362,6 @@ struct StringSink : Sink {
 };
 
 } // namespace
-
-bool NeedsParens(const Terms &terms, ValueId v, const Ctx &ctx) {
-    if (ctx.Level == Level::Argument && ExcludedFromArgument(terms, v)) return true;
-    return PrecOf(terms, v) < ctx.MinPrec;
-}
 
 void Render(const Terms &terms, ValueId v, const Ctx &ctx, Sink &sink) { Printer{terms, sink}.Render(v, ctx); }
 

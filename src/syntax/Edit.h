@@ -26,9 +26,10 @@ struct Edit {
 
 enum class Side : uint8_t { Before, After };
 
-bool IsComposition(Kind);
+constexpr bool IsComposition(Kind k) { return k >= Kind::Seq && k <= Kind::RecComp; }
 
-bool IsExpression(Kind);
+// Exclude statements, and the parts of an expression that are not one.
+constexpr bool IsExpression(Kind k) { return k >= Kind::Seq && k != Kind::Rule && k != Kind::Modulator && k != Kind::Hole && k != Kind::Str; }
 
 // Retext labels through their containing widget node.
 constexpr bool IsLabelled(Kind k) { return k >= Kind::Button && k <= Kind::SoundfileBox; }
@@ -54,8 +55,6 @@ struct EditContext {
     // Add or remove one pair of 1-based source channels.
     Edit Connect(RefId route, uint32_t in, uint32_t out) { return Rewire(route, in, out, true); }
     Edit Disconnect(RefId route, uint32_t in, uint32_t out) { return Rewire(route, in, out, false); }
-
-    std::vector<ValueId> Entries(RefId route) const;
 
     ValueId ValueOf(RefId r) const { return Refs.Refs[r].ValueId; }
     Kind KindAt(RefId r) const { return Terms.KindOf(ValueOf(r)); }

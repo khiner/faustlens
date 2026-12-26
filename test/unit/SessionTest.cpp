@@ -1,6 +1,6 @@
 #include "files/Session.h"
 #include "conformance/BoxCompare.h"
-#include "query/Snapshot.h"
+#include "query/Source.h"
 #include "signal/Graph.h"
 #include "unit/TempDir.h"
 

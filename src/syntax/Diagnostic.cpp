@@ -23,7 +23,6 @@ constexpr std::array<std::string_view, size_t(Code::Count_)> Names = {
     "eval/arity-mismatch",
     "eval/no-matching-rule",
     "eval/redefinition",
-    "eval/rule-shadowed",
     "eval/not-applicable",
     "eval/bad-access",
     "eval/non-constant-iteration-count",
