@@ -54,7 +54,7 @@ Embedded builds compile only requested targets and their dependencies.
 See [library boundaries](ARCHITECTURE.md#library-boundaries) for interpreter, DSP state transfer, and lens targets.
 
 Use `Session` and `Graph` to lower source to a `Plan`, then `arm64::Program::Compile` to produce an immutable artifact.
-Keep the Session across edits to reuse parses, and construct a new Graph unless `session.Unchanged(graph.Eval.Inputs)`.
+Keep the Session across edits to reuse parses, and construct a new Graph unless `session.Unchanged(graph.Evaluation.Inputs)`.
 `Program::Encode` and `Program::Decode` save and load its bytes.
 `NativeCode::Publish` resolves host bindings and publishes executable code.
 `Native::Create` creates independent instances sharing the code and layout.

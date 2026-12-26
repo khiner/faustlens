@@ -1,8 +1,7 @@
-// Compare evaluated diagrams with a bijection over node and slot ids.
+// Compare circuits with a bijection over node and slot ids.
 #pragma once
 
-#include "box/Box.h"
-#include "eval/Eval.h"
+#include "eval/Evaluation.h"
 
 #include <algorithm>
 #include <expected>
@@ -13,22 +12,16 @@
 
 namespace faustlens::test {
 
-struct BoxSide {
-    const Boxes &Boxes;
-    const Terms &Terms;
-};
-
 // Return the first mismatched node pair on failure.
-std::expected<void, std::string> Isomorphic(const BoxSide &a, BoxId x, const BoxSide &b, BoxId y);
+std::expected<void, std::string> Isomorphic(const Circuits &a, CircuitId x, const Circuits &b, CircuitId y);
 
 // Format graph structure for diagnostics.
-std::string PrintBox(const BoxSide &, BoxId, int max_depth = 6);
+std::string PrintCircuit(const Circuits &, CircuitId, int max_depth = 6);
 
 // Evaluate a file and format its process.
 inline std::string ShapeOf(Session &s, const std::string &path) {
-    Evaluator eval(s, path);
-    const BoxId box = eval.Process();
-    return PrintBox({eval.Boxes, s.Terms}, box);
+    const Evaluation e = Evaluate(s, path);
+    return PrintCircuit(e.Circuits, e.Process);
 }
 
 // Normalize metadata keys and duplicate values to reference printing conventions.

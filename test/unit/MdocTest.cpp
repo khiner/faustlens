@@ -1,4 +1,4 @@
-#include "conformance/BoxCompare.h"
+#include "conformance/CircuitCompare.h"
 #include "syntax/Lexer.h"
 #include "syntax/Parser.h"
 #include "syntax/Printer.h"

@@ -1,4 +1,4 @@
-#include "conformance/BoxCompare.h"
+#include "conformance/CircuitCompare.h"
 #include "conformance/Sweep.h"
 
 using namespace faustlens;
@@ -12,7 +12,7 @@ TEST_CASE("reference diagrams preserve metadata and channel counts") {
         REQUIRE(printed.Ok);
         CHECK(program.Arity.Ins == printed.Arity.Ins);
         CHECK(program.Arity.Outs == printed.Arity.Outs);
-        const auto declares = SameDeclares(program.Eval.Metadata, printed.Eval.Metadata);
+        const auto declares = SameDeclares(program.Evaluation.Metadata, printed.Evaluation.Metadata);
         CHECK_MESSAGE(declares, (declares ? "" : declares.error()));
     });
 }

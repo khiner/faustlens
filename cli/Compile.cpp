@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("Input and output paths must differ");
         const Graph graph(session, input.string());
         bool errors = !graph.Ok;
-        for (const auto &d : graph.Diagnostics()) {
+        for (const auto &d : graph.Diagnostics(session)) {
             std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
             errors = errors || d.Severity == Severity::Error;
         }

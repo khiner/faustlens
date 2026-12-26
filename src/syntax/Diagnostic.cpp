@@ -33,7 +33,6 @@ constexpr std::array<std::string_view, size_t(Code::Count_)> Names = {
     "eval/no-modulation-target",
     "eval/invalid-pattern",
     "eval/invalid-route",
-    "prop/unsupported",
     "prop/duplicate-path",
     "prop/duplicate-bargraph-path",
     "prop/division-by-zero",

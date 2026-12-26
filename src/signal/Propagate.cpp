@@ -3,7 +3,6 @@
 #include "signal/Simplify.h"
 
 #include <algorithm>
-#include <format>
 #include <utility>
 
 namespace faustlens {
@@ -68,23 +67,12 @@ uint32_t Propagator::Stacks::Push(uint32_t parent, uint32_t key, uint32_t value)
 }
 
 // Resolve label group paths and store interned text innermost first and UI paths outermost first.
-uint32_t Propagator::Widget(BoxId widget, UiKind kind, const Bounds &bounds) {
-    UiItem w{.Path = Groups, .Kind = kind, .Init = bounds.Init, .Min = bounds.Min, .Max = bounds.Max, .Step = bounds.Step, .Origin = Boxes.OriginOf(widget)};
-    for (const PathSeg &seg : LabelToPath(Terms.Str(Boxes.Get(widget).Payload))) {
-        if (seg.Root()) w.Path.clear();
-        else if (seg.Parent()) {
-            if (!w.Path.empty()) w.Path.pop_back();
-        } else w.Path.push_back(seg);
-    }
-    const std::vector<PathSeg> printed(w.Path.rbegin(), w.Path.rend());
-    w.Label = Sigs.InternStr(PathText(printed));
+uint32_t Propagator::Widget(CircuitId widget, UiKind kind, double init, double min, double max, double step) {
+    UiItem w{.Path = Groups, .Kind = kind, .Init = init, .Min = min, .Max = max, .Step = step, .Circuit = widget};
+    Follow(w.Path, Circuits.Str(Circuits.Get(widget).Payload));
+    w.Label = Sigs.InternStr(PathText(w.Path));
     Ui.push_back(std::move(w));
     return Ui.back().Label;
-}
-
-std::vector<SigId> Propagator::Fail(BoxId b, std::string_view why) {
-    Diags.push_back({.Code = Code::PropUnsupported, .Payload = std::format("{}: {}", BoxKindName(Boxes.KindOf(b)), why)});
-    return {Sigs.MakeInt(0)};
 }
 
 SigId Propagator::Bin(BinOpCode b, SigId x, SigId y) {
@@ -104,27 +92,27 @@ SigId Propagator::Delay1(SigId x) {
 
 SigId Propagator::Select2(SigId sel, SigId a, SigId b) { return Sigs.Make(SigKind::Select2, {sel, a, b}); }
 
-std::vector<SigId> Propagator::Run(BoxId box, int32_t inputs) {
+std::vector<SigId> Propagator::Run(CircuitId circuit) {
     std::vector<SigId> in;
-    in.reserve(inputs);
-    for (int32_t i = 0; i < inputs; ++i) in.push_back(Sigs.MakeLeaf(SigKind::Input, uint32_t(i)));
-    return Propagate(box, std::move(in));
+    for (int32_t i = 0; i < Circuits.ArityOf(circuit).Ins; ++i) in.push_back(Sigs.MakeLeaf(SigKind::Input, uint32_t(i)));
+    return Propagate(circuit, std::move(in));
 }
 
-std::vector<SigId> Propagator::Propagate(BoxId box, std::vector<SigId> in) {
-    uint64_t h = Mix(Mix(Mix(0x9e3779b9ull, box), SlotsNow), PathNow);
+std::vector<SigId> Propagator::Propagate(CircuitId circuit, std::vector<SigId> in) {
+    uint64_t h = Mix(Mix(Mix(0x9e3779b9ull, circuit), SlotsNow), PathNow);
     for (const SigId s : in) h = Mix(h, s);
     const uint32_t known = Memo.Find(h, [&](uint32_t i) {
         const Result &r = Results[i];
-        return r.Box == box && r.Slots == SlotsNow && r.Path == PathNow && r.InCount == in.size() && std::equal(in.begin(), in.end(), Pool.begin() + r.In);
+        return r.Circuit == circuit && r.Slots == SlotsNow && r.Path == PathNow && r.InCount == in.size() &&
+            std::equal(in.begin(), in.end(), Pool.begin() + r.In);
     });
     if (known != HashIndex::None) {
         const auto out = Pool.begin() + Results[known].Out;
         return {out, out + Results[known].OutCount};
     }
-    Result result{box, SlotsNow, PathNow, uint32_t(Pool.size()), uint32_t(in.size())};
+    Result result{circuit, SlotsNow, PathNow, uint32_t(Pool.size()), uint32_t(in.size())};
     Pool.insert(Pool.end(), in.begin(), in.end());
-    std::vector<SigId> out = Real(box, in);
+    std::vector<SigId> out = Real(circuit, in);
     result.Out = uint32_t(Pool.size());
     result.OutCount = uint32_t(out.size());
     Pool.insert(Pool.end(), out.begin(), out.end());
@@ -133,35 +121,37 @@ std::vector<SigId> Propagator::Propagate(BoxId box, std::vector<SigId> in) {
     return out;
 }
 
-std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
-    const Node &n = Boxes.Get(box);
-    const auto kids = Boxes.Children(box);
+std::vector<SigId> Propagator::Real(CircuitId circuit, std::vector<SigId> &in) {
+    const Node &n = Circuits.Get(circuit);
+    const auto kids = Circuits.Children(circuit);
     const auto one = [&](SigId s) { return std::vector<SigId>{s}; };
 
-    switch (Boxes.KindOf(box)) {
-        case BoxKind::Int: return one(Sigs.MakeInt(Boxes.IntValue(box)));
-        case BoxKind::Real: return one(Sigs.MakeReal(Boxes.RealValue(box)));
+    switch (Circuits.KindOf(circuit)) {
+        case CircuitKind::Int: return one(Sigs.MakeInt(Circuits.IntValue(circuit)));
+        case CircuitKind::Real: return one(Sigs.MakeReal(Circuits.RealValue(circuit)));
 
-        case BoxKind::Waveform: {
-            const std::vector<double> &w = Boxes.WaveformAt(n.Aux);
-            return {Sigs.MakeInt(int32_t(w.size())), Sigs.Make(SigKind::Waveform, n.Form, 0, Sigs.AddWaveform(w), {})};
+        case CircuitKind::Waveform: {
+            std::vector<double> samples;
+            for (const CircuitId k : kids) samples.push_back(Circuits.NumberOf(k));
+            const bool integral = std::ranges::all_of(kids, [&](CircuitId k) { return Circuits.KindOf(k) == CircuitKind::Int; });
+            return {Sigs.MakeInt(int32_t(kids.size())), Sigs.Make(SigKind::Waveform, integral ? 0 : 1, 0, Sigs.AddWaveform(std::move(samples)), {})};
         }
 
         // Preserve the declared type in Form.
-        case BoxKind::FConst: return one(Sigs.Make(SigKind::FConst, n.Form, Sigs.InternStr(Terms.Str(n.Payload)), 0, {}));
-        case BoxKind::FVar: return one(Sigs.Make(SigKind::FVar, n.Form, Sigs.InternStr(Terms.Str(n.Payload)), 0, {}));
+        case CircuitKind::FConst: return one(Sigs.Make(SigKind::FConst, n.Form, Sigs.InternStr(Circuits.Str(n.Payload)), 0, {}));
+        case CircuitKind::FVar: return one(Sigs.Make(SigKind::FVar, n.Form, Sigs.InternStr(Circuits.Str(n.Payload)), 0, {}));
 
-        case BoxKind::Cut: return {};
-        case BoxKind::Wire: return in;
+        case CircuitKind::Cut: return {};
+        case CircuitKind::Wire: return in;
 
-        case BoxKind::Slot: {
+        case CircuitKind::Slot: {
             for (uint32_t i = SlotsNow; i != 0; i = Slots.Frames[i].Parent)
-                if (Slots.Frames[i].Key == box) return one(Slots.Frames[i].Value);
-            if (Constants) return one(Sigs.MakeLeaf(SigKind::Input, 10000 + box));
-            return Fail(box, "unbound slot");
+                if (Slots.Frames[i].Key == circuit) return one(Slots.Frames[i].Value);
+            // A constant can be part of a function, whose parameter is then an input like any other.
+            return one(Sigs.MakeLeaf(SigKind::Input, 10000 + circuit));
         }
 
-        case BoxKind::Symbolic: {
+        case CircuitKind::Symbolic: {
             const uint32_t outer = std::exchange(SlotsNow, Slots.Push(SlotsNow, kids[0], in[0]));
             std::vector<SigId> rest(in.begin() + 1, in.end());
             std::vector<SigId> out = Propagate(kids[1], std::move(rest));
@@ -169,7 +159,7 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             return out;
         }
 
-        case BoxKind::Prim: {
+        case CircuitKind::Prim: {
             const Prim p = Prim(n.Payload);
             if (p == Prim::Mem) return one(Delay1(in[0]));
             if (p == Prim::FDelay) return one(Delay(in[0], in[1]));
@@ -197,52 +187,45 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             }
             if (const BinOpCode b = BinOpFor(p); b != BinOpCode::Count_) return one(Bin(b, in[0], in[1]));
             // Rewrite extended primitives during propagation, including nonconstant arguments.
-            if (const Ext e = ExtFor(p); e != Ext::Count_) return one(SimpExtended(Sigs, e, in));
-            if (p == Prim::Wire) return in;
-            if (p == Prim::Cut) return {};
-            return Fail(box, "no signal for this primitive");
+            return one(SimpExtended(Sigs, ExtFor(p), in));
         }
 
-        case BoxKind::FFun: {
-            const auto &signature{Boxes.SignatureAt(n.Aux)};
-            const auto name{Terms.Str(n.Payload)};
-            if (Math == MathBindings::Builtin && signature.Result == FType::Float && signature.Args.size() == 1 && signature.Args[0] == uint8_t(FType::Float))
+        case CircuitKind::FFun: {
+            const std::string &args{Circuits.Signatures[n.Aux].Args};
+            const auto name{Circuits.Str(n.Payload)};
+            if (Math == MathBindings::Builtin && FType(n.Form) == FType::Float && args.size() == 1 && FType(args[0]) == FType::Float)
                 for (const Ext op : BuiltinMath)
                     if (name == ExtName(op)) {
                         RequiredMath |= uint64_t{1} << uint8_t(op);
                         return one(SimpExtended(Sigs, op, in));
                     }
-            const std::string args(signature.Args.begin(), signature.Args.end());
-            return one(Sigs.Make(SigKind::FFun, uint8_t(signature.Result), Sigs.InternStr(name), Sigs.InternStr(args), in));
+            return one(Sigs.Make(SigKind::FFun, n.Form, Sigs.InternStr(name), Sigs.InternStr(args), in));
         }
 
-        case BoxKind::Button:
-        case BoxKind::Checkbox: {
-            const bool check = n.Kind == uint8_t(BoxKind::Checkbox);
-            const uint32_t path = Widget(box, check ? UiKind::Checkbox : UiKind::Button);
-            return one(Sigs.MakeLeaf(check ? SigKind::Checkbox : SigKind::Button, path));
-        }
+        case CircuitKind::Button: return one(Sigs.MakeLeaf(SigKind::Button, Widget(circuit, UiKind::Button)));
+        case CircuitKind::Checkbox: return one(Sigs.MakeLeaf(SigKind::Checkbox, Widget(circuit, UiKind::Checkbox)));
 
-        // Represent bound arguments as real-valued child signals.
-        case BoxKind::NumericWidget: {
-            static constexpr SigKind ByForm[] = {SigKind::VSlider, SigKind::HSlider, SigKind::NumEntry};
-            if (n.Form > 2) return Fail(box, "unknown widget");
-            static constexpr UiKind UiByForm[] = {UiKind::VSlider, UiKind::HSlider, UiKind::NumEntry};
-            const Bounds &b = Boxes.BoundsAt(n.Aux);
-            const uint32_t path = Widget(box, UiByForm[n.Form], b);
-            return one(Sigs.Make(ByForm[n.Form], 0, path, 0, {Sigs.MakeReal(b.Init), Sigs.MakeReal(b.Min), Sigs.MakeReal(b.Max), Sigs.MakeReal(b.Step)}));
+        // Represent bounds as real-valued child signals.
+        case CircuitKind::NumericWidget: {
+            static constexpr std::pair<SigKind, UiKind> ByForm[] = {
+                {SigKind::VSlider, UiKind::VSlider}, {SigKind::HSlider, UiKind::HSlider}, {SigKind::NumEntry, UiKind::NumEntry}
+            };
+            const auto [kind, ui] = ByForm[n.Form];
+            const auto bound = [&](size_t i) { return Circuits.RealValue(kids[i]); };
+            const uint32_t path = Widget(circuit, ui, bound(0), bound(1), bound(2), bound(3));
+            return one(Sigs.Make(kind, 0, path, 0, {Sigs.MakeReal(bound(0)), Sigs.MakeReal(bound(1)), Sigs.MakeReal(bound(2)), Sigs.MakeReal(bound(3))}));
         }
-        case BoxKind::Bargraph: {
-            const SigKind k = n.Form == 0 ? SigKind::VBargraph : SigKind::HBargraph;
-            const Bounds &b = Boxes.BoundsAt(n.Aux);
-            const uint32_t path = Widget(box, n.Form == 0 ? UiKind::VBargraph : UiKind::HBargraph, b);
-            return one(Sigs.Make(k, 0, path, 0, {Sigs.MakeReal(b.Min), Sigs.MakeReal(b.Max), in[0]}));
+        case CircuitKind::Bargraph: {
+            const bool vertical = n.Form == 0;
+            const double min = Circuits.RealValue(kids[0]), max = Circuits.RealValue(kids[1]);
+            const uint32_t path = Widget(circuit, vertical ? UiKind::VBargraph : UiKind::HBargraph, 0, min, max);
+            return one(Sigs.Make(vertical ? SigKind::VBargraph : SigKind::HBargraph, 0, path, 0, {Sigs.MakeReal(min), Sigs.MakeReal(max), in[0]}));
         }
 
         // Emit the read clamp here to preserve it in the signal graph.
-        case BoxKind::Soundfile: {
+        case CircuitKind::Soundfile: {
             const uint32_t chans = n.Aux;
-            const SigId sf = Sigs.MakeLeaf(SigKind::Soundfile, Widget(box, UiKind::Soundfile), chans);
+            const SigId sf = Sigs.MakeLeaf(SigKind::Soundfile, Widget(circuit, UiKind::Soundfile), chans);
             const SigId part = in[0];
             const SigId len = Sigs.Make(SigKind::SoundfileLength, {sf, part});
             const SigId rate = Sigs.Make(SigKind::SoundfileRate, {sf, part});
@@ -254,51 +237,35 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             return out;
         }
 
-        case BoxKind::Group: {
+        case CircuitKind::Group: {
             const uint32_t outer = std::exchange(PathNow, Paths.Push(PathNow, n.Payload, n.Form));
-            Groups.push_back({std::string(Terms.Str(n.Payload)), n.Form, true});
+            Groups.push_back({std::string(Circuits.Str(n.Payload)), n.Form});
             std::vector<SigId> out = Propagate(kids[0], in);
             Groups.pop_back();
             PathNow = outer;
             return out;
         }
 
-        case BoxKind::Seq: return Propagate(kids[1], Propagate(kids[0], in));
-
-        case BoxKind::Par: {
-            const int32_t in1 = Boxes.ArityOf(kids[0]).Ins;
-            std::vector<SigId> a(in.begin(), in.begin() + in1);
-            std::vector<SigId> b(in.begin() + in1, in.end());
-            std::vector<SigId> l = Propagate(kids[0], std::move(a));
-            const std::vector<SigId> r = Propagate(kids[1], std::move(b));
-            l.insert(l.end(), r.begin(), r.end());
-            return l;
+        case CircuitKind::Par: {
+            const auto left = in.begin() + Circuits.ArityOf(kids[0]).Ins;
+            std::vector<SigId> out = Propagate(kids[0], {in.begin(), left});
+            out.append_range(Propagate(kids[1], {left, in.end()}));
+            return out;
         }
 
-        case BoxKind::Split: {
-            const std::vector<SigId> l = Propagate(kids[0], in);
-            const size_t nbus = size_t(Boxes.ArityOf(kids[1]).Ins);
-            std::vector<SigId> fan(nbus);
-            for (size_t b = 0; b < nbus; ++b) fan[b] = l[b % l.size()];
-            return Propagate(kids[1], std::move(fan));
-        }
-
-        case BoxKind::Merge: {
-            const std::vector<SigId> l = Propagate(kids[0], in);
-            const size_t nbus = size_t(Boxes.ArityOf(kids[1]).Ins);
-            std::vector<SigId> mixed(nbus);
-            for (size_t b = 0; b < nbus; ++b) {
-                SigId t = b < l.size() ? l[b] : Sigs.MakeInt(0);
-                for (size_t i = b + nbus; i < l.size(); i += nbus) t = Bin(BinOpCode::Add, t, l[i]);
-                mixed[b] = t;
-            }
-            return Propagate(kids[1], std::move(mixed));
+        case CircuitKind::Seq:
+        case CircuitKind::Split:
+        case CircuitKind::Merge: {
+            const std::vector<SigId> outs = Propagate(kids[0], in);
+            std::vector<SigId> ins(size_t(Circuits.ArityOf(kids[1]).Ins), NoSig);
+            ForEachWire(outs.size(), ins.size(), [&](size_t o, size_t i) { ins[i] = ins[i] == NoSig ? outs[o] : Bin(BinOpCode::Add, ins[i], outs[o]); });
+            return Propagate(kids[1], std::move(ins));
         }
 
         // Delay recursive feedback by one sample and expose group outputs at the current sample.
-        case BoxKind::Rec: {
-            const int32_t out1 = Boxes.ArityOf(kids[0]).Outs;
-            const int32_t in2 = Boxes.ArityOf(kids[1]).Ins;
+        case CircuitKind::Rec: {
+            const int32_t out1 = Circuits.ArityOf(kids[0]).Outs;
+            const int32_t in2 = Circuits.ArityOf(kids[1]).Ins;
             const SigId g = Sigs.OpenRec();
 
             std::vector<SigId> back(static_cast<size_t>(in2));
@@ -328,16 +295,14 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             return out;
         }
 
-        case BoxKind::Environment: return {};
-
-        case BoxKind::Route: {
-            if (n.Aux == 0) return Fail(box, "route without a constant table");
-            const RouteTable &t = Boxes.RouteAt(n.Aux - 1);
+        case CircuitKind::Route: {
+            const auto [ins, outs] = Circuits.ArityOf(circuit);
             const SigId zero = Sigs.MakeInt(0);
-            std::vector<SigId> out(size_t(t.Outs), zero);
-            for (size_t i = 0; i + 1 < t.Pairs.size(); i += 2) {
-                const int32_t src = t.Pairs[i], dst = t.Pairs[i + 1];
-                if (dst <= 0 || dst > t.Outs || src <= 0 || src > t.Ins) continue;
+            std::vector<SigId> out(size_t(outs), zero);
+            const std::vector<int32_t> pairs = Circuits.RoutePairs(circuit);
+            for (size_t i = 0; i < pairs.size(); i += 2) {
+                const int32_t src = pairs[i], dst = pairs[i + 1];
+                if (dst <= 0 || dst > outs || src <= 0 || src > ins) continue;
                 // Replace the initial zero to avoid adding redundant sum nodes.
                 const SigId acc = out[dst - 1], add = in[src - 1];
                 out[dst - 1] = acc == zero ? add : add == zero ? acc : SimpBinOp(Sigs, BinOpCode::Add, acc, add);
@@ -345,8 +310,9 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             return out;
         }
 
-        default: return Fail(box, "not a circuit");
+        case CircuitKind::Count_: break;
     }
+    std::unreachable();
 }
 
 } // namespace faustlens

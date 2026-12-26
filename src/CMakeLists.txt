@@ -50,8 +50,8 @@ add_dependencies(faustlens_files faustlens_notices)
 
 # The evaluator reads constants from propagated and simplified signals, so signal analysis is in this library.
 add_library(faustlens_eval
-    box/Box.cpp
-    box/Label.cpp
+    circuit/Circuit.cpp
+    circuit/Label.cpp
     signal/Signal.cpp
     signal/ContentHash.cpp
     signal/Simplify.cpp
@@ -61,7 +61,7 @@ add_library(faustlens_eval
     signal/NormalForm.cpp
     signal/Propagate.cpp
     signal/RecGroups.cpp
-    eval/Env.cpp
+    eval/Scope.cpp
     eval/Eval.cpp
     eval/Apply.cpp)
 target_include_directories(faustlens_eval PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

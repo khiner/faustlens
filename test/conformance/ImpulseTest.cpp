@@ -210,7 +210,7 @@ Verdict Measure(const fs::path &path) {
 
 // Return why the program does not compile, or empty. The CLI rejects a program on the same conditions.
 std::string Rejection(const Program &prog) {
-    for (const Diagnostic &d : prog.Diagnostics())
+    for (const Diagnostic &d : prog.Diagnostics(prog.Session))
         if (d.Severity == Severity::Error) return std::format("{}: {}", CodeName(d.Code), d.Payload);
     if (!prog.Ok) return "did not evaluate";
     const auto lowered = prog.Lower();

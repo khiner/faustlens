@@ -1,6 +1,6 @@
 // Check circuit equivalence after lift, print, parse, and evaluation.
 #include "eval/Lift.h"
-#include "conformance/BoxCompare.h"
+#include "conformance/CircuitCompare.h"
 #include "conformance/Sweep.h"
 #include "syntax/Printer.h"
 
@@ -15,25 +15,24 @@ using namespace faustlens;
 using namespace faustlens::test;
 
 TEST_CASE("lifting requires every symbolic slot to have a visible binder") {
-    struct {
-        Terms Terms;
-        Boxes Boxes;
-    } s;
-    const StrId x = s.Terms.InternStr("fl_slot2");
-    const BoxId ambient = s.Boxes.NewSlot(x);
-    const BoxId local = s.Boxes.NewSlot(s.Terms.InternStr("y"));
-    const BoxId body = s.Boxes.Make(BoxKind::Par, {ambient, local});
-    const BoxId lambda = s.Boxes.Make(BoxKind::Symbolic, {local, body});
-    CHECK_FALSE(Lift(s.Terms, s.Boxes, ambient));
-    const std::vector<SlotName> names{{s.Boxes.Get(ambient).Aux, x}};
-    const auto lifted = Lift(s.Terms, s.Boxes, lambda, names);
+    Terms terms;
+    Circuits circuits;
+    const CircuitId ambient = circuits.NewSlot("x"), local = circuits.NewSlot("y");
+    const CircuitId body = circuits.Make(CircuitKind::Par, {ambient, local});
+    const CircuitId lambda = circuits.Make(CircuitKind::Symbolic, {local, body});
+    const auto unbound = Lift(terms, circuits, ambient);
+    CHECK_FALSE(unbound);
+    CHECK(unbound.Declined != nullptr);
+    CHECK(unbound.At == ambient);
+    const std::vector<SlotName> names{{circuits.Get(ambient).Aux, terms.InternStr("fl_slot2")}};
+    const auto lifted = Lift(terms, circuits, lambda, names);
     REQUIRE(lifted);
-    CHECK(PrintTerm(s.Terms, lifted.Term) == "\\(fl_slot2_1).(fl_slot2,fl_slot2_1)");
-    const BoxId escaped = s.Boxes.Make(BoxKind::Par, {lambda, body});
-    CHECK_FALSE(Lift(s.Terms, s.Boxes, escaped, names));
+    CHECK(PrintTerm(terms, lifted.Term) == "\\(fl_slot2_1).(fl_slot2,fl_slot2_1)");
+    const CircuitId escaped = circuits.Make(CircuitKind::Par, {lambda, body});
+    CHECK_FALSE(Lift(terms, circuits, escaped, names));
 }
 
-TEST_CASE("the Box-to-Term lift: print it, read it back, and it is the same circuit") {
+TEST_CASE("lifting a circuit: print it, read it back, and it is the same circuit") {
     namespace fs = std::filesystem;
     const auto paths = DspPaths();
     REQUIRE(paths.size() == 101);
@@ -41,22 +40,22 @@ TEST_CASE("the Box-to-Term lift: print it, read it back, and it is the same circ
         INFO(path.string());
         Session session;
         session.AddSearchPath(path.parent_path());
-        Evaluator eval(session, fs::weakly_canonical(path).string());
-        const auto box = eval.Process();
-        REQUIRE_FALSE(eval.Boxes.IsError(box));
-        const auto lifted = Lift(session.Terms, eval.Boxes, box);
+        const Evaluation eval = Evaluate(session, fs::weakly_canonical(path).string());
+        const CircuitId circuit = eval.Process;
+        REQUIRE(circuit != NoCircuit);
+        const auto lifted = Lift(session.Terms, eval.Circuits, circuit);
         REQUIRE_MESSAGE(lifted, lifted.Declined);
         const auto text = "process = " + PrintTerm(session.Terms, lifted.Term) + ";\n";
         session.SetBuffer("/lift_test.dsp", text);
-        Evaluator relifted(session, "/lift_test.dsp");
-        const auto again = relifted.Process();
-        REQUIRE_FALSE(relifted.Boxes.IsError(again));
-        const auto same = Isomorphic({eval.Boxes, session.Terms}, box, {relifted.Boxes, session.Terms}, again);
+        const Evaluation relifted = Evaluate(session, "/lift_test.dsp");
+        const CircuitId again = relifted.Process;
+        REQUIRE(again != NoCircuit);
+        const auto same = Isomorphic(eval.Circuits, circuit, relifted.Circuits, again);
         CHECK_MESSAGE(same, (same ? "" : same.error()));
     }
 }
 
-TEST_CASE("the lift takes the desugared spelling everywhere") {
+TEST_CASE("the lift takes the desugared spelling everywhere, with iterations unrolled") {
     struct Case {
         const char *Source;
         const char *Lifted;
@@ -67,40 +66,17 @@ TEST_CASE("the lift takes the desugared spelling everywhere") {
              Case{"process = 0 - _;", "process = 0,_ : -;"},
              Case{"process = _ @ 3;", "process = _,3 : @;"},
              Case{"process = _ ^ 2;", "process = _,2 : pow;"},
+             Case{"process = par(i, 3, _ * i);", "process = (_,0 : *),(_,1 : *),(_,2 : *);"},
          }) {
         CAPTURE(c.Source);
         Session s;
         const std::string path = "/desugar.dsp";
         s.SetBuffer(path, c.Source);
-        Evaluator eval(s, path);
-        const BoxId box = eval.Process();
-        REQUIRE_FALSE(eval.Boxes.IsError(box));
-        const Lifted out = Lift(s.Terms, eval.Boxes, box);
+        const Evaluation eval = Evaluate(s, path);
+        const CircuitId circuit = eval.Process;
+        REQUIRE(circuit != NoCircuit);
+        const Lifted out = Lift(s.Terms, eval.Circuits, circuit);
         REQUIRE(out.Term != NoTerm);
         CHECK(std::format("process = {};", PrintTerm(s.Terms, out.Term)) == c.Lifted);
     }
-}
-
-TEST_CASE("the lift is partial by design, and says which node it stopped on") {
-    Session s;
-    const std::string path = "/partial.dsp";
-    s.SetBuffer(path, "process = _ : undefined_name;");
-    Evaluator eval(s, path);
-    const BoxId box = eval.Process();
-    const Lifted out = Lift(s.Terms, eval.Boxes, box);
-    CHECK(out.Term == NoTerm);
-    CHECK(out.Declined != nullptr);
-    CHECK(out.At != NoBox);
-}
-
-TEST_CASE("iterations are unrolled, which is what the evaluated view shows") {
-    Session s;
-    const std::string path = "/unroll.dsp";
-    s.SetBuffer(path, "process = par(i, 3, _ * i);");
-    Evaluator eval(s, path);
-    const BoxId box = eval.Process();
-    REQUIRE_FALSE(eval.Boxes.IsError(box));
-    const Lifted out = Lift(s.Terms, eval.Boxes, box);
-    REQUIRE(out.Term != NoTerm);
-    CHECK(PrintTerm(s.Terms, out.Term) == "(_,0 : *),(_,1 : *),(_,2 : *)");
 }

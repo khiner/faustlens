@@ -1,5 +1,5 @@
 #include "eval/Expand.h"
-#include "conformance/BoxCompare.h"
+#include "conformance/CircuitCompare.h"
 #include "doctest.h"
 #include "query/Definition.h"
 #include "syntax/Splice.h"
@@ -20,20 +20,37 @@ TEST_CASE("materialization preserves lexical scope and program semantics") {
         Session session;
         session.SetBuffer("/gain.lib", "gain=3;");
         session.SetBuffer("/expand.dsp", source);
-        Evaluator before{session, "/expand.dsp"};
-        const auto original{before.Process()};
+        const auto before{Evaluate(session, "/expand.dsp")};
         const auto &file{session.TermsOf("/expand.dsp")};
         const auto selected{file.Refs.Chain(uint32_t(source.find(needle))).at(0)};
         const auto edit{Expand(session, file.Path, selected)};
         REQUIRE_MESSAGE(edit, (edit.Declined ? edit.Declined : ""));
         const auto script{SpliceContext(session.Terms, file.Text, file.Refs, file.Tokens).Splice(edit)};
         session.SetBuffer(file.Path, ApplyScript(source, script));
-        Evaluator after{session, file.Path};
-        const auto rewritten{after.Process()};
-        REQUIRE_FALSE(after.Boxes.IsError(rewritten));
-        CHECK(test::Isomorphic({before.Boxes, session.Terms}, original, {after.Boxes, session.Terms}, rewritten).has_value());
+        const auto after{Evaluate(session, file.Path)};
+        REQUIRE(after.Process != NoCircuit);
+        CHECK(test::Isomorphic(before.Circuits, before.Process, after.Circuits, after.Process).has_value());
     }
 }
+
+TEST_CASE("an expression is written in its lexical scope, whether or not the program uses it") {
+    for (const auto &[source, needle, written] : std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"unused=2+3; process=_;", "+3", "unused=5; process=_;"},
+             {"f(x)=x*2; process=_;", "*2", "f(x)=x,2 : *; process=_;"},
+             {"gain=2; process=_*gain : foo; foo=_;", "*gain", "gain=2; process=(_,2 : *) : foo; foo=_;"},
+             {"unused=1:2; process=_;", ":2", ""},
+         }) {
+        CAPTURE(source);
+        Session session;
+        session.SetBuffer("/expand.dsp", source);
+        const auto &file{session.TermsOf("/expand.dsp")};
+        const auto edit{Expand(session, file.Path, file.Refs.Chain(uint32_t(source.find(needle))).at(0))};
+        CHECK(bool(edit) == !written.empty());
+        CHECK(bool(edit) == (edit.Declined == nullptr));
+        if (edit) CHECK(ApplyScript(source, SpliceContext(session.Terms, file.Text, file.Refs, file.Tokens).Splice(edit)) == written);
+    }
+}
+
 TEST_CASE("materialization rejects unresolved expressions and preserves an evaluated expression") {
     Session session;
     for (const auto &[source, valid] : std::vector<std::pair<std::string, bool>>{{"process=_,2:*;", true}, {"process=_:undefined_name;", false}}) {

@@ -20,7 +20,7 @@ std::vector<std::string> Declared(const std::string &source) {
     REQUIRE(graph.Ok);
     const ParsedFile &f = s.TermsOf("/p.dsp");
     std::vector<std::string> out;
-    for (const ControlOrigin &o : ControlOrigins(graph))
+    for (const ControlOrigin &o : ControlOrigins(s.Terms, graph))
         for (const Span &at : Marks(f, o.Term)) out.push_back(o.Label + " " + f.Text.substr(at.Begin, at.End - at.Begin));
     return out;
 }

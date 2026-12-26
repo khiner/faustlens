@@ -1,4 +1,4 @@
-#include "conformance/BoxCompare.h"
+#include "conformance/CircuitCompare.h"
 
 #include "doctest.h"
 
@@ -11,10 +11,10 @@ namespace {
 
 struct Program {
     Session S;
-    Evaluator Eval;
-    BoxId Box;
+    Evaluation Out;
+    std::vector<Diagnostic> Diags;
 
-    explicit Program(const std::string &src, const std::string &path = "/probe.dsp") : Eval(Load(S, src, path), path), Box(Eval.Process()) {}
+    explicit Program(const std::string &src, const std::string &path = "/probe.dsp") : Out(Evaluate(Load(S, src, path), path)), Diags(Out.Diagnostics(S)) {}
 
     static Session &Load(Session &s, const std::string &src, const std::string &path) {
         s.SetBuffer(path, src);
@@ -22,10 +22,10 @@ struct Program {
     }
 
     bool Ok() const { return Error().empty(); }
-    std::string Error() const { return FirstError(Eval.Diagnostics()); }
-    std::string Shape() const { return PrintBox({Eval.Boxes, S.Terms}, Box, 12); }
-    Arity Arity() const { return Eval.Boxes.ArityOf(Box); }
-    bool Raised(Code c) const { return faustlens::test::Raised(Eval.Diagnostics(), c); }
+    std::string Error() const { return FirstError(Diags); }
+    std::string Shape() const { return PrintCircuit(Out.Circuits, Out.Process, 12); }
+    Arity Arity() const { return Out.Circuits.ArityOf(Out.Process); }
+    bool Raised(Code c) const { return faustlens::test::Raised(Diags, c); }
 };
 
 std::string Shape(const std::string &body) {
@@ -86,7 +86,7 @@ TEST_CASE("`with` sees the enclosing scope and `letrec` becomes one") {
     CHECK(Program("process = v letrec { };").Raised(Code::EvalUnboundName));
 }
 
-TEST_CASE("`.` resolves in the captured environment, not the current one") {
+TEST_CASE("`.` resolves in the captured scope, not the current one") {
     CHECK(Shape("e.a with { e = environment { a = n; n = 1; }; n = 99; }") == "Int(1)");
     CHECK(Shape("e.f.a with { e = environment { f = environment { a = k; }; k = 7; }; }") == "Int(7)");
     CHECK(!Accepts("process = 1 . a;"));
@@ -130,7 +130,7 @@ TEST_CASE("modulation, the four ways to get it backwards") {
     const Program one("process = [\"Wet\": *(2) -> hslider(\"Wet\", 0, 0, 1, 0.1)];");
     REQUIRE_MESSAGE(one.Ok(), one.Error());
     CHECK(one.Arity().Ins == 0);
-    CHECK(one.Shape() == "Seq[NumericWidget(Wet) Seq[Par[Wire Int(2)] Prim(*)]]");
+    CHECK(one.Shape() == "Seq[NumericWidget(Wet)[Real(0.000000) Real(0.000000) Real(1.000000) Real(0.100000)] Seq[Par[Wire Int(2)] Prim(*)]]");
 
     CHECK(Shape("[\"Wet\": 0.5 -> hslider(\"Wet\", 0, 0, 1, 0.1)]") == "Real(0.500000)");
 
@@ -142,7 +142,7 @@ TEST_CASE("modulation, the four ways to get it backwards") {
 
     const Program miss("process = [\"Nope\": 0.5 -> hslider(\"Gain\", 0, 0, 1, 0.1)];");
     CHECK(miss.Ok());
-    CHECK(miss.Shape() == "NumericWidget(Gain)");
+    CHECK(miss.Shape().starts_with("NumericWidget(Gain)"));
     CHECK(miss.Raised(Code::EvalNoModulationTarget));
 
     CHECK(!Accepts("process = [\"a\": (_,_,_ :> _) -> hslider(\"a\", 0, 0, 1, 1)];"));
@@ -163,7 +163,7 @@ TEST_CASE("`inputs` and `outputs` report arity as a number") {
     CHECK(Shape("inputs(!)") == "Int(1)");
 }
 
-TEST_CASE("arity is checked at construction and `Error` absorbs its neighbours") {
+TEST_CASE("arity is checked at construction, and one mismatch is one error") {
     CHECK(!Accepts("process = _ : _,_;"));
     CHECK(!Accepts("process = _,_ :> _,_,_;"));
     CHECK(!Accepts("process = _,_ <: _,_,_;"));
@@ -171,9 +171,16 @@ TEST_CASE("arity is checked at construction and `Error` absorbs its neighbours")
     CHECK(Accepts("process = _,_ :> _;"));
     const Program p("process = (_ : _,_) : _ : _;");
     int errors = 0;
-    for (const Diagnostic &d : p.Eval.Diagnostics())
+    for (const Diagnostic &d : p.Diags)
         if (d.Severity == Severity::Error) ++errors;
     CHECK(errors == 1);
+}
+
+TEST_CASE("a lambda of several parameters is the same function wherever it is written") {
+    const std::string direct = Program("process = (\\(x,y).(x-y))(3,1);").Shape();
+    CHECK(Program("f = \\(x,y).(x-y);\nprocess = f(3,1);").Shape() == direct);
+    CHECK(Program("f(x,y) = x-y;\nprocess = f(3,1);").Shape() == direct);
+    CHECK(Accepts("process = \\(x,y).(x-y);"));
 }
 
 TEST_CASE("divergence is bounded") {
@@ -182,7 +189,7 @@ TEST_CASE("divergence is bounded") {
     CHECK(p.Raised(Code::EvalLoopDetected));
 }
 
-TEST_CASE("a hole evaluates to Error, and the rest of the file still evaluates") {
+TEST_CASE("a hole evaluates to nothing, and the rest of the file still evaluates") {
     const Program p("broken = ?;\nprocess = 1;");
     CHECK(p.Shape() == "Int(1)");
 }
@@ -192,12 +199,12 @@ TEST_CASE("the precision filter drops a statement and says so") {
     REQUIRE_MESSAGE(p.Ok(), p.Error());
     CHECK(p.Shape() == "Int(2)");
     bool info = false;
-    for (const Diagnostic &d : p.Eval.Diagnostics()) info = info || (d.Code == Code::InfoPrecisionFiltered && d.Severity == Severity::Info);
+    for (const Diagnostic &d : p.Diags) info = info || (d.Code == Code::InfoPrecisionFiltered && d.Severity == Severity::Info);
     CHECK(info);
     CHECK(!Accepts("singleprecision process = 1;"));
 }
 
-TEST_CASE("`component` and `library` evaluate in a fresh, empty environment") {
+TEST_CASE("`component` and `library` evaluate in a fresh, empty scope") {
     Session s;
     s.SetBuffer("/lib.dsp", "n = 1;\nprocess = n;\n");
     s.SetBuffer("/main.dsp", "n = 99;\nprocess = component(\"/lib.dsp\");\n");
@@ -211,7 +218,7 @@ TEST_CASE("`component` and `library` evaluate in a fresh, empty environment") {
 
 TEST_CASE("`declare name key \"v\"` is reachability-dependent") {
     const auto has = [](const Program &p, std::string_view suffix) {
-        return std::ranges::any_of(p.Eval.Metadata.Entries, [&](const auto &e) { return e.first.ends_with(suffix); });
+        return std::ranges::any_of(p.Out.Metadata.Entries, [&](const auto &e) { return e.first.ends_with(suffix); });
     };
     Program const reached("declare used author \"me\";\nused = 1;\nprocess = used;");
     REQUIRE(reached.Ok());

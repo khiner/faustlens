@@ -26,8 +26,8 @@ add_executable(faustlens_tests
     property/SessionTest.cpp
     property/TypesTest.cpp
     property/TransferTest.cpp
-    conformance/BoxCompare.cpp
-    conformance/BoxTest.cpp
+    conformance/CircuitCompare.cpp
+    conformance/CircuitTest.cpp
     conformance/LiftTest.cpp
     conformance/SigParse.cpp
     conformance/UiTest.cpp

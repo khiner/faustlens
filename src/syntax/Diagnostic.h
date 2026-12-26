@@ -36,7 +36,6 @@ enum class Code : uint16_t {
     EvalNoModulationTarget, // warning
     EvalInvalidPattern,
     EvalInvalidRoute,
-    PropUnsupported,
     PropDuplicatePath,
     PropDuplicateBargraphPath, // warning
     PropDivisionByZero,

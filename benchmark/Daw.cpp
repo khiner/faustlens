@@ -153,7 +153,7 @@ void Measure(int tracks) {
         session.TermsOf(path);
         lap(ParseStage);
         // A graph evaluates as it is constructed, so time that stage on its own first.
-        Evaluator(session, path).Process();
+        faustlens::Evaluate(session, path);
         lap(Evaluate);
         auto next = std::make_unique<Compiled>(session, path);
         const Graph &graph = next->Graph;

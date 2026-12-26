@@ -8,8 +8,8 @@
 
 namespace faustlens {
 
-// Return the environment that a place in a file is evaluated in, with symbolic parameters.
-std::expected<EnvId, const char *> ContextAt(Evaluator &, const ParsedFile &, RefId);
+// Return the scope that a place in a file is evaluated in, with symbolic parameters.
+std::expected<ScopeId, const char *> ContextAt(Evaluator &, const ParsedFile &, RefId);
 
 // Return one rewrite of a file for preview or materialization, preserving comments when spliced.
 // Evaluates only what the selected expression needs, independently of any compile.

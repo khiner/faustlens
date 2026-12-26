@@ -5,20 +5,17 @@
 namespace faustlens {
 
 Graph::Graph(Session &s, const std::string &path, bool add_normal_form, MathBindings math)
-    : Eval(s, path, add_normal_form), Prop(Eval.Boxes, s.Terms, Sigs, math), Box(Eval.Process()), Arity(Eval.Boxes.ArityOf(Box)),
-      Ok(!Eval.Boxes.IsError(Box) && Arity.Known) {
-    if (!Ok) return;
-    const auto reject = [this](Code code, std::string payload) {
-        Prop.Diags.push_back({.Code = code, .Payload = std::move(payload)});
-        Ok = false;
-    };
+    : Evaluation(Evaluate(s, path, add_normal_form)), Prop(Evaluation.Circuits, Sigs, math) {
+    if (Evaluation.Process == NoCircuit) return;
+    Arity = Evaluation.Circuits.ArityOf(Evaluation.Process);
     if (Arity.Outs == 0) {
-        reject(Code::PropNoOutput, {});
+        Rejected.push_back({.Code = Code::PropNoOutput});
         return;
     }
-    Outs = Normalize(Sigs, Types, Prop.Run(Box, Arity.Ins), add_normal_form);
-    if (!Prop.Diags.empty()) Ok = false;
-    if (!Sigs.DivisionsByZero.empty()) reject(Code::PropDivisionByZero, std::string(DivisionName(Sigs, Sigs.DivisionsByZero.front())));
+    Outs = Normalize(Sigs, Types, Prop.Run(Evaluation.Process), add_normal_form);
+    if (!Sigs.DivisionsByZero.empty())
+        Rejected.push_back({.Code = Code::PropDivisionByZero, .Payload = std::string(DivisionName(Sigs, Sigs.DivisionsByZero.front()))});
+    Ok = Rejected.empty();
 }
 
 const std::vector<SigId> &Graph::Lowered() const {
@@ -41,11 +38,11 @@ std::expected<Plan, std::string> Graph::Lower() const {
     });
 }
 
-UiNode Graph::Ui() const { return BuildUiTree(Prop.Ui, RootLabel(Eval.Metadata), KeepCounts(Sigs, Lowered())); }
+UiNode Graph::Ui() const { return BuildUiTree(Prop.Ui, RootLabel(Evaluation.Metadata), KeepCounts(Sigs, Lowered())); }
 
-std::vector<Diagnostic> Graph::Diagnostics() const {
-    std::vector<Diagnostic> all = Eval.Diagnostics();
-    all.append_range(Prop.Diags);
+std::vector<Diagnostic> Graph::Diagnostics(Session &session) const {
+    std::vector<Diagnostic> all = Evaluation.Diagnostics(session);
+    all.append_range(Rejected);
     return all;
 }
 

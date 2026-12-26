@@ -10,14 +10,16 @@ Pinned `lib/faust` supplies standard-library data and the test oracle's referenc
 |---|---|---|
 | Text | Source bytes, including comments, formatting, and incomplete input | Consumer buffers |
 | Term | Interned surface-syntax values and per-file occurrence refs | Session or consumer-owned syntax pools |
-| Box | Evaluated, arity-checked diagrams | Graph |
+| Circuit | What a program evaluates to: a graph of stages with known channel counts | Evaluation |
+| Evaluation | Every circuit made, and the expression and scope that each came from | Graph, or a consumer that keeps it |
 | Signal | Hash-consed signal nodes and analysis data | Graph |
 | Plan | Instructions, state layout, UI, soundfiles, and foreign-symbol descriptors | Compiled artifact |
 | Instance | Registers, state fields, controls, and execution lifecycle | Caller-owned instance |
 
 Term preserves source forms such as `a+b`, `(a,b) : +`, numeric lexemes, and operator spellings.
-Evaluation desugars Term into Box, then propagation constructs Signal.
-A signal owns its labels and its foreign argument types, so lowering reads signals alone.
+Evaluation turns Term into Circuit, then propagation constructs Signal.
+Each is an immutable value in an arena that gives equal nodes one id, and all four kinds of node have one layout (`Node` in `Arena.h`).
+A stage reads only the one before it, so a circuit owns its labels and a signal owns its foreign argument types.
 Analysis and lowering produce a Plan shared by both execution paths.
 The native backend compiles Plan instructions to an immutable ARM64 artifact, and the interpreter executes Plan instructions directly.
 Both use the same instance state, lifecycle, controls, and DSP state transfer.
@@ -32,18 +34,19 @@ Diagnostics recover source ranges through ref traversal.
 
 ### Structural and evaluated views
 
-The editable diagram renders Term before evaluation.
-For example, `par(i, 10, osc(i))` remains one structural stage while its evaluated Box contains unrolled circuits.
+A diagram has the stages of Term and the channels of Evaluation.
+For example, `par(i, 10, osc(i))` remains one structural stage while its circuit contains the unrolled copies and gives it ten outputs.
 
-Expansion evaluates the selected source occurrence in its lexical scope and displays a read-only projection.
-Enclosing function parameters become symbolic bindings, and selected calls use their own arguments.
-Occurrence refs distinguish equal values evaluated in different scopes.
+`Evaluation` is one immutable value per compile, and says what the program made of each expression in each scope that reached it.
+A consumer walks down from the body of `process` in the scope `Root`, looking up `Results` for an expression's circuit and `Inside` for the scope of what it stands for.
+A definition can only name a function, as `osc = oscsin` does; `Reached` has the scope in which a call through it evaluated that function's body.
+So a stage opened inside a call shows that call's own values, and nothing is evaluated to draw it.
 
-Materialization lifts the evaluated circuit into Term and splices it into source.
+Materialization evaluates the selected source occurrence in its lexical scope, lifts the circuit into Term and splices it into source.
+Enclosing function parameters become symbolic bindings, because the source serves every call.
 It preserves circuit behavior, including enclosing bindings, and can change surface spelling.
 Ambient slots require visible source binder names, and symbolic abstractions receive fresh binders.
-Errors, environments, and free slots without visible binders are declined.
-Both expansion preview and materialization use the same rewrite result.
+Errors and free slots without visible binders are declined.
 
 ### Retentive lens contracts
 
@@ -94,7 +97,7 @@ Grouping parentheses remain in ref spans, and the printer derives required group
 
 Recovery frames preserve enclosing synchronization tokens and match stop tokens at their entry bracket depth.
 A failed frame emits a diagnostic and a Hole containing its source bytes and completed children.
-Holes print verbatim and evaluate to Error.
+Holes print verbatim and evaluate to nothing.
 This recovery policy keeps incomplete source editable.
 
 Tree-sitter provides an independent acceptance and token-boundary oracle.
@@ -106,7 +109,7 @@ The printer emits single-line expressions and line-separated statements, preserv
 
 A compile is a function of parsed files.
 `Session` keeps each file's text and parse, and parses a file again only when its text changes.
-Everything after parsing belongs to one `Graph`: its evaluator, Box graph, environments, and signals all start empty and are discarded together.
+Everything after parsing belongs to one `Graph`: its evaluator, circuits, scopes, and signals all start empty and are discarded together.
 No result can therefore depend on earlier edits, and there are no dependencies to track.
 
 While it evaluates, a compile records its `Inputs`: the interned root of every file it read, and the path that every import, `library`, and `component` resolved to.
@@ -114,8 +117,8 @@ When `Session::Unchanged(inputs)` holds, compiling again would give the same pro
 Terms exclude layout and comments, so editing those never compiles.
 Syntax errors are read from the current parses, and other diagnostics name a term, so both stay in place when text moves.
 
-Within one compile, evaluation memoizes by `(value id, environment id)`.
-Interned environments preserve binding order and lexical scope.
+Within one compile, evaluation memoizes by `(value id, scope id)`.
+Interned scopes preserve binding order and lexical scope.
 Signal construction shares equal nodes, and passes index results by node id.
 Output-sensitive iteration uses sorted or insertion order, including in the hash tables of `Flat.h`, so equal inputs give an identical Plan.
 
@@ -133,7 +136,7 @@ The embedded `old/` and `dx7/` libraries also resolve by bare name, as in an ins
 
 Each compile resolves every path again, so a file that appears later is found.
 Disk text is cached until the consumer reports a change with `Touch`.
-Imported definitions merge into file environments; component and library targets are read when evaluation reaches them.
+Imported definitions merge into file scopes; component and library targets are read when evaluation reaches them.
 An import cycle is an error.
 Evaluation cycles are detected independently by in-flight memo keys and a depth bound.
 
@@ -143,8 +146,7 @@ A Session requires external synchronization.
 Its term pool is append-only for its lifetime, and every graph made from it refers to those terms.
 A Graph must not outlive its Session.
 Parsing is deterministic, so two sessions that hold the same text number its refs identically.
-A consumer can parse the text it edits in one session, compile it in another on a different thread, and exchange refs, source text and edit scripts instead of terms.
-Expansion evaluates only the selected expression.
+A consumer can parse the text it edits in one session, compile it in another on a different thread, and find the evaluation of a ref by listing the compiler's term for each.
 
 Parsing and evaluation recurse to fixed depth limits.
 `CompileThread` provides the 64 MB stack that they need; a secondary thread's default of 512 KB overflows on some of the physical-modeling examples.
@@ -152,14 +154,21 @@ Parsing and evaluation recurse to fixed depth limits.
 ## Compilation
 
 Evaluation performs desugaring, application, pattern matching, lexical scoping, iteration, label substitution, and metadata collection.
-Box construction validates known arities and propagates errors without duplicate enclosing diagnostics.
-Partially applied cases retain per-rule environments and match one argument at a time.
-A constant (an iteration count, a widget bound, a numeric pattern argument, a function argument) is the number that a box's signal simplifies to.
-The evaluator propagates the box in its own signal arena and simplifies it without promotion, so `0 * x + 2` and a waveform's size are constants.
+
+An expression evaluates to a circuit, to a function, or to nothing after an error, which is reported once.
+A circuit is finished: it holds the kinds of `faust::Box` that can remain after evaluation, and its channel counts are known because its parts were checked when it was made.
+A function still waits for something: a lambda or `case` for arguments, a component or environment for use, a pattern for a match.
+An operator with a function among its operands is a function too, so `take(2, (f, g))` can select one.
+Functions stay inside the evaluator.
+The program's result, an operand of a primitive, and a counted or modulated expression are finished by applying each remaining function to a slot, its unknown argument.
+A constant (an iteration count, a widget bound, a numeric pattern argument, a function argument) is the number that a circuit's signal simplifies to.
+The evaluator propagates the circuit in its own signal arena and simplifies it without promotion, so `0 * x + 2` and a waveform's size are constants.
 A constant zero divisor found there is an error even when the value is unused.
 A route's sizes and entries are read after propagation alone.
 
-Propagation connects Box inputs through the composition operators to construct Signal.
+Propagation gives a circuit its input signals and returns its output signals.
+`:`, `<:` and `:>` connect channels by one rule, `ForEachWire`: the shorter side repeats, and wires that meet at an input add.
+A diagram draws its wires by the same rule.
 Recursive groups reserve an id before constructing branches and intern the completed group afterward.
 Group hashing represents self-references with canonical binding positions.
 Projections expose current-sample outputs, and feedback reads pass through explicit delays.
@@ -257,25 +266,26 @@ The consumer owns publication, crossfading, and instance retirement.
 `faustlens_native` binds and publishes ARM64 artifacts and creates instances sharing executable code.
 `faustlens_interp` executes Plan instructions directly.
 `faustlens_migrate` provides optional DSP state transfer.
-`faustlens_lens` provides source and origin queries, printing, splicing, structural edits, and scope-aware materialization.
+`faustlens_lens` provides source and definition queries, printing, splicing, structural edits, and scope-aware materialization.
 Standalone native builds include the compiler and shared runtime and require only the embedded Faust libraries as third-party source data.
 
 ## Consumers
 
-[FaustEditor](../FaustEditor/README.md) owns documents, history, diagram geometry, selection, widgets, compilation scheduling, and audio-device lifecycle.
+[FaustEditor](../FaustEditor/README.md) owns documents, history, diagrams, selection, widgets, compilation scheduling, and audio-device lifecycle.
 It translates user commands into FaustLens edits and applies their source replacements through its history.
 [AudioGraphEstimation](../AudioGraphEstimation/README.md) owns objectives, fitting, prediction assessment, and topology search policy.
 Both consumers use the same pinned compiler and runtime.
 
 `DefinitionOf` and `Inside` find where the source writes what an expression stands for, through scopes, imports, libraries and components.
 They resolve names by position and never evaluate, so a consumer can show and edit a definition while the program does not compile.
-`ControlOrigins` returns the expression that declared each control that the program keeps.
+A function stands for its body, however many lambdas write it.
+`ControlOrigins` returns the expressions that evaluated to each control.
 The consumer chooses which matching file to display.
 
 ## Scope and validation
 
 The compiler covers Faust's definition language, block-diagram algebra, signal processing, and native and interpreted execution.
-Scope includes lexical environments, pattern matching, imports, iterations, metadata, route, local-definition modification, and modulation.
+Scope includes lexical scoping, pattern matching, imports, iterations, metadata, route, local-definition modification, and modulation.
 Fixed-point code generation, additional text backends, reference API compatibility, MIDI/OSC, polyphony, and compiling foreign C are outside the current scope.
 
 The oracle covers 101 programs at five levels:
@@ -301,7 +311,7 @@ Tests require every corpus program to compile and compare numerical results inde
 Focused probes cover conversion, remainder, shifts, composition, routing, and index clamping.
 
 Source-editing properties check token coverage, print/parse consistency, identity splices, retained correspondence, and bounded full-program reparsing.
-Every name in the corpus and the libraries must lead to the definition that evaluation uses.
+Every name in the corpus and the libraries must lead to the definition that evaluation uses, and every stage that opens must have a scope and a result.
 Additional tests compare compiles in an edited session with fresh ones, types inferred across passes with types inferred at once, DSP state transfer, and native publication lifetimes.
 The session comparison edits the program, an imported file, a library, and a component, and covers errors, their positions, and metadata.
 FaustEditor tests audio continuity, widget history, and application publication.
@@ -314,7 +324,8 @@ Build and oracle commands are in [README.md](README.md).
 |---|---|
 | src/syntax | Lexer, parser, terms, refs, diagnostics, printer, and splices |
 | src/files | Overlay VFS, embedded libraries, and the parsed-file session |
-| src/eval, src/box | Evaluation, lexical environments, and Box graphs |
+| src/eval | Evaluation, scopes, and lifting a circuit back to a term |
+| src/circuit | Circuits and labels |
 | src/signal | Signal graphs, analysis, normalization, Plan, and UI descriptors |
 | src/arm64 | Native code generation and artifact serialization |
 | src/runtime | Native publication, interpreter, shared state, DSP state transfer, foreign symbols, and soundfiles |

@@ -39,10 +39,10 @@ std::string Describe(Session &s, const Graph &g) {
         out += plan ? std::format("plan {:016x}\n", Hash(*plan)) : std::format("not lowered: {}\n", plan.error());
         Flatten(g.Ui(), "", out);
     }
-    for (const auto &[key, value] : g.Eval.Metadata.Entries) out += std::format("declare {}: {}\n", key, value);
-    for (const Diagnostic &d : g.Diagnostics()) {
+    for (const auto &[key, value] : g.Evaluation.Metadata.Entries) out += std::format("declare {}: {}\n", key, value);
+    for (const Diagnostic &d : g.Diagnostics(s)) {
         out += std::format("{} {} {}:", int(d.Severity), CodeName(d.Code), d.Payload);
-        for (const auto &[path, _] : g.Eval.Inputs.Files) {
+        for (const auto &[path, _] : g.Evaluation.Inputs.Files) {
             if (d.Subject == NoValue && s.Terms.Str(d.File) != path) continue;
             for (const Span &at : d.Subject == NoValue ? std::vector{Span{d.Begin, d.End}} : Marks(s.TermsOf(path), d.Subject))
                 out += std::format(" {}[{},{})", path, at.Begin, at.End);
@@ -174,7 +174,7 @@ Verdict Sweep(const Case &c) {
         text = Edit(text, rng, what);
         session.SetBuffer(edited.string(), text);
         // Reuse the program as an editor does when no input changed.
-        const bool reused = session.Unchanged(program->Eval.Inputs);
+        const bool reused = session.Unchanged(program->Evaluation.Inputs);
         if (reused) ++v.Reused;
         else program = std::make_unique<Graph>(session, root);
 

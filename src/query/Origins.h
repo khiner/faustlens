@@ -16,8 +16,8 @@ struct ControlOrigin {
     auto operator<=>(const ControlOrigin &) const = default;
 };
 
-// Return every control that the compiled program keeps, with an expression that evaluated to it, in label order.
+// Return every control that the compiled program keeps, with each expression that evaluated to it, in label order.
 // Equal terms are one expression, so its places can include some that the program never reached.
-std::vector<ControlOrigin> ControlOrigins(const Graph &);
+std::vector<ControlOrigin> ControlOrigins(const Terms &, const Graph &);
 
 } // namespace faustlens

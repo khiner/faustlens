@@ -119,7 +119,7 @@ inline Compilation Compile(const std::filesystem::path &path, const std::string 
     session.SetBuffer(path.string(), source);
     const Graph graph(session, path.string());
     if (!graph.Ok) {
-        for (const auto &d : graph.Diagnostics()) std::cerr << d.Payload << '\n';
+        for (const auto &d : graph.Diagnostics(session)) std::cerr << d.Payload << '\n';
         throw std::runtime_error("source compilation failed");
     }
     auto plan = Require(graph.Lower());

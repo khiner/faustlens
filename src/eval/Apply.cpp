@@ -1,43 +1,30 @@
-#include "box/Label.h"
+#include "circuit/Label.h"
 #include "eval/Eval.h"
 
 #include <algorithm>
 #include <format>
+#include <ranges>
 #include <span>
 #include <string>
 
 namespace faustlens {
 namespace {
 
-bool SpecialInfix(Prim p) { return (p >= Prim::Add && p <= Prim::Control) || p == Prim::Pow; }
-
-bool Structural(BoxKind k) { return IsComposition(k) || k == BoxKind::Route; }
-
-// Return the reversed absolute path without group codes, metadata, or empty segments.
+// Return the names on a label's path, innermost first, without metadata or empty names.
 std::vector<std::string> LabelPath(std::string_view label) {
-    std::vector<std::string> abs;
-    for (const PathSeg &seg : LabelToPath(label)) {
-        if (seg.Root()) abs.clear();
-        else if (seg.Parent()) {
-            if (!abs.empty()) abs.pop_back();
-        } else if (std::string name = LabelOnly(seg.Name); !name.empty()) abs.push_back(std::move(name));
-    }
-    std::ranges::reverse(abs);
-    return abs;
+    std::vector<PathSeg> path;
+    Follow(path, label);
+    std::vector<std::string> names;
+    for (const PathSeg &seg : path | std::views::reverse)
+        if (std::string name = LabelOnly(seg.Name); !name.empty()) names.push_back(std::move(name));
+    return names;
 }
 
+// Return the names in a modulation target, innermost first.
 std::vector<std::string> TargetToPath(std::string_view target) {
     std::vector<std::string> path;
-    std::string current;
-    for (const char c : target) {
-        if (c == '/') {
-            if (!current.empty()) path.push_back(current);
-            current.clear();
-        } else {
-            current += c;
-        }
-    }
-    if (!current.empty()) path.push_back(current);
+    for (const auto name : std::views::split(target, '/'))
+        if (!name.empty()) path.emplace_back(std::string_view(name));
     std::ranges::reverse(path);
     return path;
 }
@@ -53,365 +40,234 @@ bool PathMatchesLabel(std::span<const std::string> path, std::span<const std::st
     return true;
 }
 
-bool MatchGroup(std::span<const std::string> group, std::span<const std::string> target, std::vector<std::string> &rest) {
-    // Reversed group paths match the target suffix.
-    if (group.size() > target.size()) return false;
-    const size_t at = target.size() - group.size();
-    if (!std::equal(group.begin(), group.end(), target.begin() + at)) return false;
-    rest.assign(target.begin(), target.begin() + at);
-    return true;
-}
-
 } // namespace
 
-BoxId Evaluator::Apply(BoxId fun, std::span<const BoxId> args, ValueId subject) {
+Evaluator::Result Evaluator::Apply(Result fun, std::span<const Result> args) {
     if (args.empty()) return fun;
-    if (Boxes.IsError(fun)) return Boxes.Error;
-    for (const BoxId a : args)
-        if (Boxes.IsError(a)) return Boxes.Error;
+    if (!fun || std::ranges::contains(args, Result())) return {};
 
-    if (Boxes.KindOf(fun) == BoxKind::PatternMatcher) return Apply(MatchArgument(fun, args[0], subject), args.subspan(1), subject);
+    if (fun.IsFunction()) {
+        const Node f = Functions.Get(fun.Function());
+        switch (FunctionKind(f.Kind)) {
+            case FunctionKind::Lambda: {
+                const Result arg = Reduce(args[0]);
+                if (!arg) return {};
+                const std::vector<ValueId> kids = TermKids(f.Payload);
+                const ScopeId inside = Scopes.PushValue(f.Aux, Terms.Get(kids[0]).Payload, arg.Id);
+                if (Terms.KindOf(kids[1]) != Kind::Lambda) Enter(KeyNow, inside);
+                return Apply(Eval(kids[1], inside), args.subspan(1));
+            }
+            case FunctionKind::Component: {
+                const Result process = Eval(f.Payload, f.Aux);
+                Enter(KeyNow, InsideOf(Key(f.Payload, f.Aux)));
+                return Apply(process, args);
+            }
+            case FunctionKind::Environment: return Fail(Code::EvalNotApplicable, "an environment is not a function");
+            case FunctionKind::Case: return Apply(ApplyCase(fun.Function(), args[0]), args.subspan(1));
+            case FunctionKind::Variable:
+            case FunctionKind::Operator: break;
+        }
+    }
 
-    if (Boxes.KindOf(fun) != BoxKind::Closure) {
-        // Apply a non-function F as `(a, b, ...) : F`, padding unused inputs with wires.
-        const BoxId efun = ToSymbolic(fun);
-        const auto par = [&](std::span<const BoxId> l) {
-            BoxId r = l.back();
-            for (size_t i = l.size() - 1; i-- > 0;) r = Compose(BoxKind::Par, l[i], r, subject);
-            return r;
-        };
-        const auto seq = [&](BoxId l, BoxId r) { return Compose(BoxKind::Seq, l, r, subject); };
-        std::vector<BoxId> list(args.begin(), args.end());
-        const Arity fa = Boxes.ArityOf(efun); // Copy before Arities can reallocate.
-        if (!fa.Known) return seq(par(list), fun);
-
+    // Apply a circuit F as `(a, b, ...) : F`, padding unused inputs with wires.
+    std::vector<Result> list(args.begin(), args.end());
+    if (const CircuitId circuit = Finish(fun); circuit != NoCircuit) {
+        const int32_t ins = Circuits.ArityOf(circuit).Ins;
         int32_t outs = 0;
-        for (const BoxId a : args) {
-            const Arity aa = Boxes.ArityOf(ToSymbolic(a));
-            outs += aa.Known ? aa.Outs : 1;
+        for (const Result a : args) {
+            const CircuitId c = Finish(a);
+            outs += c == NoCircuit ? 1 : Circuits.ArityOf(c).Outs;
         }
-        if (outs > fa.Ins) return Fail(Code::EvalArityMismatch, subject, std::format("{} arguments against {}", outs, fa.Ins));
-
-        std::vector<BoxId> wires(size_t(fa.Ins - outs), Boxes.Wire);
-        const bool special_infix = outs == 1 && Boxes.KindOf(fun) == BoxKind::Prim && SpecialInfix(Prim(Boxes.Get(fun).Payload));
-        if (special_infix) list.insert(list.begin(), wires.begin(), wires.end());
-        else list.insert(list.end(), wires.begin(), wires.end());
-        return seq(par(list), fun);
+        if (outs > ins) return Fail(Code::EvalArityMismatch, std::format("{} arguments against {}", outs, ins));
+        const bool right = outs == 1 && !fun.IsFunction() && Circuits.KindOf(circuit) == CircuitKind::Prim && TakesSecond(Prim(Circuits.Get(circuit).Payload));
+        list.insert(right ? list.begin() : list.end(), size_t(ins - outs), Circuits.MakeLeaf(CircuitKind::Wire));
     }
-
-    const Node c = Boxes.Get(fun);
-    if (c.Form == EnvClosure) return Fail(Code::EvalNotApplicable, subject, "an environment is not a function");
-    const ValueId abstr = c.Payload;
-    const EnvId env = c.Aux;
-    if (Terms.KindOf(abstr) == Kind::Ident) return Apply(Eval(abstr, env), args, subject);
-    if (Terms.KindOf(abstr) != Kind::Lambda) return Fail(Code::EvalNotApplicable, subject);
-
-    const std::vector<ValueId> kids = TermKids(abstr);
-    BoxId arg = args[0];
-    if (const BoxId num = Numeric(arg, subject); num != NoBox) {
-        if (Boxes.IsError(num)) return num;
-        arg = num;
-    }
-    const EnvId inner = Envs.PushValue(env, Terms.Get(kids[0]).Payload, BindKind::Value, arg);
-    return Apply(Eval(kids[1], inner), args.subspan(1), subject);
+    Result all = list.back();
+    for (size_t i = list.size() - 1; i-- > 0;) all = Compose(CircuitKind::Par, list[i], all);
+    return Compose(CircuitKind::Seq, all, fun);
 }
 
-// Fold closed scalar patterns so `f(2+3)` matches `f(5)`.
-BoxId Evaluator::SimplifyPattern(BoxId p) {
-    if (const BoxId num = Numeric(p, NoTerm); num != NoBox) return num;
-    if (!Structural(Boxes.KindOf(p))) return p;
-    std::vector<BoxId> kids;
-    for (const BoxId c : BoxKids(p)) kids.push_back(SimplifyPattern(c));
-    return Boxes.Rebuild(p, kids);
-}
-
-BoxId Evaluator::EvalCase(ValueId rules, EnvId env) {
-    const uint64_t key = (uint64_t(rules) << 32) | env;
-    if (const BoxId *known = PmMemo.Find(key)) return *known;
-
-    PMState state;
-    // Limit repeated-variable equality to this pattern match.
-    const EnvId base = Envs.PushBarrier(env);
-    for (const ValueId rule : TermKids(rules)) {
-        const std::vector<ValueId> kids = TermKids(rule);
-        std::vector<BoxId> patterns;
-        for (size_t i = 0; i + 1 < kids.size(); ++i) patterns.push_back(SimplifyPattern(EvalInPattern(kids[i], env)));
-        state.Patterns.push_back(std::move(patterns));
-        state.RuleEnvs.push_back(base);
-        state.Live.push_back(1);
-    }
-    const BoxId pm = Boxes.Make(BoxKind::PatternMatcher, 0, rules, Boxes.AddPMState(std::move(state)), {});
-    PmMemo[key] = pm;
-    return pm;
-}
-
-bool Evaluator::MatchPattern(BoxId pattern, BoxId arg, EnvId &rule_env) {
-    if (Boxes.KindOf(pattern) == BoxKind::PatternVar) {
-        const StrId name = Boxes.Get(pattern).Payload;
-        if (const Binding *b = Envs.Lookup(rule_env, name, /*stop_at_barrier=*/true)) return b->Kind == BindKind::Value && b->Id == arg;
-        rule_env = Envs.PushValue(rule_env, name, BindKind::Value, arg);
-        return true;
-    }
-    const BoxKind k = Boxes.KindOf(pattern);
-    if (Structural(k) && Boxes.KindOf(arg) == k && Boxes.Children(pattern).size() == Boxes.Children(arg).size()) {
-        for (size_t i = 0; i < Boxes.Children(pattern).size(); ++i)
-            if (!MatchPattern(Boxes.Child(pattern, i), Boxes.Child(arg, i), rule_env)) return false;
-        return true;
-    }
-    return pattern == arg;
-}
-
-BoxId Evaluator::MatchArgument(BoxId pm, BoxId arg, ValueId subject) {
-    const Node n = Boxes.Get(pm);
-    PMState state = Boxes.PMStateAt(n.Aux); // Copy before appending matcher state.
-    const std::vector<ValueId> rules = TermKids(n.Payload);
-    const auto consumed = size_t(n.ChildCount);
-
-    // Fold arguments when numeric patterns require concrete values.
-    bool match_num = false;
-    for (size_t r = 0; r < rules.size(); ++r) {
-        if (!state.Live[r] || consumed >= state.Patterns[r].size()) continue;
-        const BoxKind pk = Boxes.KindOf(state.Patterns[r][consumed]);
-        match_num = match_num || pk == BoxKind::Int || pk == BoxKind::Real;
-    }
-    if (match_num) arg = SimplifyPattern(arg);
-
-    bool any = false;
-    for (size_t r = 0; r < rules.size(); ++r) {
-        if (!state.Live[r]) continue;
-        EnvId e = state.RuleEnvs[r];
-        if (consumed < state.Patterns[r].size() && MatchPattern(state.Patterns[r][consumed], arg, e)) {
-            state.RuleEnvs[r] = e;
-            any = true;
-        } else {
-            state.Live[r] = 0;
-        }
-    }
-    if (!any) return Fail(Code::EvalNoMatchingRule, subject);
-
-    const size_t npat = state.Patterns.empty() ? 0 : state.Patterns[0].size();
-    if (consumed + 1 == npat) {
-        for (size_t r = 0; r < rules.size(); ++r) {
-            if (!state.Live[r]) continue;
-            const std::vector<ValueId> kids = TermKids(rules[r]);
-            return Eval(kids.back(), state.RuleEnvs[r]);
-        }
-    }
-    std::vector<BoxId> args = BoxKids(pm);
-    args.push_back(arg);
-    return Boxes.Make(BoxKind::PatternMatcher, 0, n.Payload, Boxes.AddPMState(std::move(state)), args);
-}
-
-BoxId Evaluator::EvalInPattern(ValueId t, EnvId env) {
-    const Node n = Terms.Get(t);
-    const std::vector<ValueId> kids = TermKids(t);
-    const auto pat = [&](ValueId c) { return EvalInPattern(c, env); };
-
-    switch (Terms.KindOf(t)) {
-        case Kind::Ident: return Boxes.MakeLeaf(BoxKind::PatternVar, n.Payload);
-
-        // Resolve the callee in `f(x)` while binding argument identifiers.
-        case Kind::Apply: {
-            const BoxId fun = Terms.KindOf(kids[0]) == Kind::Ident ? Eval(kids[0], env) : pat(kids[0]);
-            std::vector<BoxId> args;
-            for (size_t i = 1; i < kids.size(); ++i) args.push_back(pat(kids[i]));
-            return Apply(fun, args, t);
-        }
-
-        case Kind::NegIdent:
-            return Compose(
-                BoxKind::Seq, Compose(BoxKind::Par, Boxes.MakeInt(0), Boxes.MakeLeaf(BoxKind::PatternVar, n.Payload), t), Boxes.MakePrim(Prim::Sub), t
-            );
-
-        case Kind::Seq:
-        case Kind::Par:
-        case Kind::Split:
-        case Kind::Merge:
-        case Kind::RecComp:
-        case Kind::BinOp:
-        case Kind::Delay1:
-        case Kind::With:
-        case Kind::LetRec:
-        case Kind::Iterate:
-        case Kind::Inputs:
-        case Kind::Outputs:
-        case Kind::Group: return RealEval(t, env, /*pattern=*/true);
-
-        case Kind::Route: {
-            std::vector<BoxId> parts{pat(kids[0]), pat(kids[1])};
-            parts.push_back(kids.size() > 2 ? pat(kids[2]) : Boxes.MakeInt(0));
-            return Boxes.Make(BoxKind::Route, parts);
-        }
-
-        case Kind::ModifLocalDef:
-        case Kind::Modulation: return Fail(Code::EvalInvalidPattern, t, Terms.KindOf(t) == Kind::Modulation ? "a modulation" : "a local definition modifier");
-
-        // Identifiers inside other expressions remain references.
-        default: return Eval(t, env);
-    }
-}
-
-BoxId Evaluator::Iterate(IterKind kind, StrId var, int32_t n, ValueId body, EnvId env, ValueId subject, bool pattern) {
-    const auto at = [&](int32_t i) {
-        const ValueId iv = Terms.MakeLeaf(Kind::Int, Terms.InternStr(std::to_string(i)));
-        const EnvId e = Envs.PushValue(env, var, BindKind::Term, iv);
-        return pattern ? EvalInPattern(body, e) : Eval(body, e);
+Evaluator::Operation Evaluator::OperationOf(Result r) const {
+    const auto operation = [](CircuitKind kind, std::span<const uint32_t> children) {
+        return IsComposition(kind) || kind == CircuitKind::Route ? Operation{kind, {children.begin(), children.end()}} : Operation();
     };
-    // Empty iterations return a 0-to-0 circuit, including sum and product.
-    const auto empty = [&] {
-        const BoxId zero = Boxes.MakeInt(0);
-        const BoxId list = Boxes.Make(BoxKind::Par, {zero, zero});
-        RouteTable table{0, 0, {0, 0}};
-        return Boxes.Make(BoxKind::Route, 0, 0, Boxes.AddRoute(std::move(table)) + 1, {zero, zero, list});
+    if (!r) return {};
+    if (!r.IsFunction()) return operation(Circuits.KindOf(r.Id), Circuits.Children(r.Id));
+    const FunctionId f = r.Function();
+    return Functions.KindOf(f) == FunctionKind::Operator ? operation(CircuitKind(Functions.Get(f).Form), Functions.Children(f)) : Operation();
+}
+
+Evaluator::Result Evaluator::Simplify(Result r) {
+    r = Reduce(r);
+    const Operation whole = OperationOf(r);
+    if (whole.Kind == CircuitKind::Count_) return r;
+    std::vector<Result> operands;
+    for (const Result part : whole.Operands) operands.push_back(Simplify(part));
+    return Join(whole.Kind, operands);
+}
+
+bool Evaluator::Matches(Result pattern, Result arg, ScopeId &scope) {
+    // A finished pattern binds nothing, and equal circuits have one id.
+    if (!pattern.IsFunction()) return pattern == arg;
+    const Node f = Functions.Get(pattern.Function());
+    if (FunctionKind(f.Kind) == FunctionKind::Variable) {
+        if (const Binding *b = Scopes.LookupMatched(scope, f.Payload)) return b->Id == arg.Id;
+        scope = Scopes.PushValue(scope, f.Payload, arg.Id);
+        return true;
+    }
+    const Operation p = OperationOf(pattern), a = OperationOf(arg);
+    if (p.Kind == CircuitKind::Count_) return pattern == arg;
+    return p.Kind == a.Kind && std::ranges::equal(p.Operands, a.Operands, [&](Result x, Result y) { return Matches(x, y, scope); });
+}
+
+Evaluator::Result Evaluator::ApplyCase(FunctionId f, Result arg) {
+    const uint32_t index = Functions.Get(f).Payload;
+    const Rules &rules = Cases[index];
+    std::vector<uint32_t> args(Functions.Children(f).begin(), Functions.Children(f).end());
+    const size_t at = args.size();
+
+    // The rules that accept the arguments so far, with the names that each binds.
+    std::vector<std::pair<uint32_t, ScopeId>> live;
+    for (uint32_t r = 0; r < rules.Patterns.size(); ++r) {
+        const std::vector<Result> &patterns = rules.Patterns[r];
+        ScopeId scope = rules.Scope;
+        if (at >= patterns.size()) continue;
+        if (std::ranges::equal(std::span(patterns).first(at), args, [&](Result p, uint32_t a) { return Matches(p, a, scope); })) live.emplace_back(r, scope);
+    }
+    // A numeric pattern requires a concrete value.
+    if (std::ranges::any_of(live, [&](const auto &l) { return IsNumber(rules.Patterns[l.first][at]); })) arg = Simplify(arg);
+    std::erase_if(live, [&](auto &l) { return !Matches(rules.Patterns[l.first][at], arg, l.second); });
+    if (live.empty()) return Fail(Code::EvalNoMatchingRule);
+
+    if (at + 1 == rules.Patterns[0].size()) {
+        const auto [rule, scope] = live.front();
+        return Eval(Terms.Children(Terms.Child(rules.Term, rule)).back(), scope);
+    }
+    args.push_back(arg.Id);
+    return MakeFunction(FunctionKind::Case, index, 0, args);
+}
+
+CircuitId Evaluator::Finish(Result r) {
+    if (!r.IsFunction()) return r.Id;
+    const FunctionId id = r.Function();
+    if (const CircuitId *known = Finished.Find(id)) return *known;
+    const About about(SubjectNow, Functions.Sources[id]);
+    const Node f = Functions.Get(id);
+
+    // Apply a function to a slot.
+    const auto symbolic = [&](CircuitId slot, Result body) -> Result {
+        const CircuitId c = Finish(body);
+        return c == NoCircuit ? Result() : Circuits.Make(CircuitKind::Symbolic, {slot, c});
+    };
+    Result out;
+    switch (FunctionKind(f.Kind)) {
+        case FunctionKind::Lambda: {
+            const std::vector<ValueId> kids = TermKids(f.Payload);
+            const ScopeId inner = SymbolicScope(f.Payload, f.Aux);
+            const CircuitId slot = Scopes.LookupLocal(inner, Terms.Get(kids[0]).Payload)->Id;
+            out = symbolic(slot, Eval(kids[1], inner));
+            break;
+        }
+        case FunctionKind::Component: out = Finish(Eval(f.Payload, f.Aux)); break;
+        case FunctionKind::Environment: out = NoChannels(); break;
+        case FunctionKind::Case: {
+            const CircuitId slot = Circuits.NewSlot("PM");
+            out = symbolic(slot, ApplyCase(id, slot));
+            break;
+        }
+        case FunctionKind::Variable: break;
+        case FunctionKind::Operator: {
+            const std::vector<uint32_t> operands(Functions.Children(id).begin(), Functions.Children(id).end());
+            std::vector<Result> finished;
+            for (const uint32_t o : operands) finished.push_back(Finish(o));
+            out = Join(CircuitKind(f.Form), finished, f.Payload, uint8_t(f.Aux));
+            break;
+        }
+    }
+    return Finished[id] = out.Id;
+}
+
+ScopeId Evaluator::SymbolicScope(ValueId lambda, ScopeId scope) {
+    const uint64_t key = Key(lambda, scope);
+    if (const ScopeId *known = SymbolicScopes.Find(key)) return *known;
+    const StrId name = Terms.Get(Terms.Child(lambda, 0)).Payload;
+    return SymbolicScopes[key] = Scopes.PushValue(scope, name, Circuits.NewSlot(Terms.Str(name)));
+}
+
+CircuitId Evaluator::NoChannels() {
+    const CircuitId zero = Circuits.MakeInt(0);
+    return Circuits.Make(CircuitKind::Route, {zero, zero, Circuits.Make(CircuitKind::Par, {zero, zero})});
+}
+
+Evaluator::Result Evaluator::Iterate(IterKind kind, StrId var, int32_t n, ValueId body, ScopeId scope, bool pattern) {
+    const auto at = [&](int32_t i) {
+        const ScopeId inner = Scopes.PushValue(scope, var, Circuits.MakeInt(i));
+        if (i == 0) Enter(KeyNow, inner);
+        return pattern ? EvalInPattern(body, inner) : Eval(body, inner);
     };
 
     if (n == 0) {
-        if (kind != IterKind::Seq) return empty();
-        const BoxId probe = ToSymbolic(at(0));
-        if (Boxes.IsError(probe)) return probe;
-        const Arity a = Boxes.ArityOf(probe);
-        if (!a.Known || a.Ins != a.Outs) return Fail(Code::EvalArityMismatch, subject, "seq's body must have as many inputs as outputs");
-        if (a.Outs == 0) return empty();
-        BoxId bus = Boxes.Wire;
-        for (int32_t j = 1; j < a.Outs; ++j) bus = Boxes.Make(BoxKind::Par, {bus, Boxes.Wire});
+        if (kind != IterKind::Seq) return NoChannels();
+        const CircuitId first = Finish(at(0));
+        if (first == NoCircuit) return pattern ? Fail(Code::EvalInvalidPattern, "the channels of a pattern variable") : Result();
+        const Arity a = Circuits.ArityOf(first);
+        if (a.Ins != a.Outs) return Fail(Code::EvalArityMismatch, "seq's body must have as many inputs as outputs");
+        if (a.Outs == 0) return NoChannels();
+        const CircuitId wire = Circuits.MakeLeaf(CircuitKind::Wire);
+        CircuitId bus = wire;
+        for (int32_t j = 1; j < a.Outs; ++j) bus = Circuits.Make(CircuitKind::Par, {bus, wire});
         return bus;
     }
 
     if (kind == IterKind::Sum || kind == IterKind::Prod) {
-        const BoxId op = Boxes.MakeLeaf(BoxKind::Prim, uint32_t(kind == IterKind::Sum ? Prim::Add : Prim::Mul));
-        BoxId res = at(0); // Preserve the sum chain.
-        for (int32_t i = 1; i < n; ++i)
-            res = Compose(
-                BoxKind::Seq, Compose(BoxKind::Par, res, at(i), subject), op, subject,
-                /*fold=*/false
-            );
-        return res;
+        const CircuitId op = Circuits.MakePrim(kind == IterKind::Sum ? Prim::Add : Prim::Mul);
+        Result out = at(0); // Preserve the sum chain.
+        for (int32_t i = 1; i < n; ++i) out = Compose(CircuitKind::Seq, Compose(CircuitKind::Par, out, at(i)), op, /*fold=*/false);
+        return out;
     }
-    const BoxKind k = kind == IterKind::Par ? BoxKind::Par : BoxKind::Seq;
-    BoxId res = at(n - 1);
-    for (int32_t i = n - 2; i >= 0; --i) res = Compose(k, at(i), res, subject, /*fold=*/false);
-    return res;
+    const CircuitKind k = kind == IterKind::Par ? CircuitKind::Par : CircuitKind::Seq;
+    Result out = at(n - 1);
+    for (int32_t i = n - 2; i >= 0; --i) out = Compose(k, at(i), out, /*fold=*/false);
+    return out;
 }
 
-BoxId Evaluator::Modulate(ValueId modulator, ValueId body, EnvId env, ValueId subject) {
-    const StrId label = EvalLabel(Terms.Get(modulator).Payload, env, subject);
-    const std::vector<std::string> path = TargetToPath(Terms.Str(label));
+Evaluator::Result Evaluator::Modulate(ValueId modulator, ValueId body, ScopeId scope) {
+    const std::string label(Circuits.Str(EvalLabel(Terms.Get(modulator).Payload, scope)));
 
     // An omitted modulation circuit defaults to the two-input `*`.
     const std::vector<ValueId> entries = TermKids(modulator);
-    const BoxId circuit = entries.empty() ? Boxes.MakePrim(Prim::Mul) : ToSymbolic(Eval(entries[0], env));
-    if (Boxes.IsError(circuit)) return circuit;
-    const Arity ca = Boxes.ArityOf(circuit);
-    if (!ca.Known || ca.Ins > 2 || ca.Outs != 1)
-        return Fail(Code::EvalBadModulationCircuit, subject, "a modulation circuit takes at most 2 inputs and produces exactly 1 output");
+    const CircuitId circuit = entries.empty() ? Circuits.MakePrim(Prim::Mul) : Finish(Eval(entries[0], scope));
+    if (circuit == NoCircuit) return {};
+    const Arity a = Circuits.ArityOf(circuit);
+    if (a.Ins > 2 || a.Outs != 1) return Fail(Code::EvalBadModulationCircuit, "a modulation circuit takes at most 2 inputs and produces exactly 1 output");
 
-    const BoxId slot = ca.Ins == 2 ? Boxes.NewSlot(label) : NoBox;
-    const BoxId evaluated = ToSymbolic(Eval(body, env));
-    if (Boxes.IsError(evaluated)) return evaluated;
+    const CircuitId slot = a.Ins == 2 ? Circuits.NewSlot(label) : NoCircuit;
+    const CircuitId evaluated = Finish(Eval(body, scope));
+    if (evaluated == NoCircuit) return {};
 
     bool matched = false;
-    const BoxId rewritten = Implant(evaluated, path, slot, ca.Ins, circuit, matched);
-    if (!matched) Raise(Code::EvalNoModulationTarget, subject, std::string(Terms.Str(label)), Severity::Warning);
-    if (ca.Ins != 2) return rewritten;
+    const CircuitId rewritten = Implant(evaluated, TargetToPath(label), slot, circuit, matched);
+    if (!matched) Raise(Code::EvalNoModulationTarget, label, Severity::Warning);
     // Bind the additional input of a two-input circuit during propagation.
-    return Boxes.Make(BoxKind::Symbolic, {slot, rewritten});
+    return slot == NoCircuit || rewritten == NoCircuit ? rewritten : Circuits.Make(CircuitKind::Symbolic, {slot, rewritten});
 }
 
-BoxId Evaluator::Implant(BoxId box, std::span<const std::string> path, BoxId slot, int32_t ins, BoxId circuit, bool &matched) {
-    const Node n = Boxes.Get(box);
-    const std::vector<BoxId> kids = BoxKids(box);
-    const auto widget = [&](StrId label) {
-        if (!PathMatchesLabel(path, LabelPath(Terms.Str(label)))) return box;
+CircuitId Evaluator::Implant(CircuitId c, std::span<const std::string> path, CircuitId slot, CircuitId circuit, bool &matched) {
+    const Node n = Circuits.Get(c);
+    const CircuitKind kind = Circuits.KindOf(c);
+    if (kind >= CircuitKind::Button && kind <= CircuitKind::Bargraph) {
+        if (!PathMatchesLabel(path, LabelPath(Circuits.Str(n.Payload)))) return c;
         matched = true;
-        if (ins == 0) return circuit;
-        if (ins == 1) return Boxes.Make(BoxKind::Seq, {box, circuit});
-        return Boxes.Make(BoxKind::Seq, {Boxes.Make(BoxKind::Par, {box, slot}), circuit});
-    };
-
-    switch (Boxes.KindOf(box)) {
-        case BoxKind::Button:
-        case BoxKind::Checkbox:
-        case BoxKind::NumericWidget:
-        case BoxKind::Bargraph: return widget(n.Payload);
-        case BoxKind::Group: {
-            std::vector<std::string> rest;
-            const std::span<const std::string> inner = MatchGroup(LabelPath(Terms.Str(n.Payload)), path, rest) ? std::span<const std::string>(rest) : path;
-            const BoxId body = Implant(kids[0], inner, slot, ins, circuit, matched);
-            return Boxes.Make(BoxKind::Group, n.Form, n.Payload, n.Aux, {body});
-        }
-        default: {
-            if (kids.empty()) return box;
-            std::vector<BoxId> rebuilt;
-            rebuilt.reserve(kids.size());
-            for (const BoxId c : kids) rebuilt.push_back(Implant(c, path, slot, ins, circuit, matched));
-            return Boxes.Rebuild(box, rebuilt);
-        }
+        if (Circuits.ArityOf(circuit).Ins == 0) return circuit;
+        return Compose(CircuitKind::Seq, slot == NoCircuit ? c : Compose(CircuitKind::Par, c, slot), circuit, /*fold=*/false).Id;
     }
-}
+    if (kind != CircuitKind::Group && kind != CircuitKind::Symbolic && !IsComposition(kind)) return c;
 
-EnvId Evaluator::SymbolicEnvironment(ValueId lambda, EnvId env) {
-    const uint64_t key = (uint64_t(lambda) << 32) | env;
-    if (const EnvId *known = SymbolicEnvs.Find(key)) return *known;
-    const StrId name = Terms.Get(Terms.Child(lambda, 0)).Payload;
-    const EnvId inner = Envs.PushValue(env, name, BindKind::Value, Boxes.NewSlot(name));
-    SymbolicEnvs[key] = inner;
-    return inner;
-}
-
-BoxId Evaluator::ToSymbolic(BoxId b) {
-    if (const BoxId *known = Symbolic.Find(b)) return *known;
-    BoxId out = b;
-    const Node n = Boxes.Get(b);
-    switch (Boxes.KindOf(b)) {
-        case BoxKind::Closure: {
-            if (n.Form == EnvClosure) {
-                out = Boxes.MakeLeaf(BoxKind::Environment);
-                break;
-            }
-            const ValueId abstr = n.Payload;
-            const EnvId env = n.Aux;
-            if (Terms.KindOf(abstr) == Kind::Ident) {
-                out = ToSymbolic(Eval(abstr, env));
-                break;
-            }
-            if (Terms.KindOf(abstr) != Kind::Lambda) {
-                out = Fail(Code::EvalNotAClosure, NoTerm);
-                break;
-            }
-            // Apply to a symbolic slot to normalize an unapplied definition.
-            const std::vector<ValueId> kids = TermKids(abstr);
-            const StrId name = Terms.Get(kids[0]).Payload;
-            const EnvId inner = SymbolicEnvironment(abstr, env);
-            const BoxId slot = Envs.LookupLocal(inner, name)->Id;
-            const BoxId body = ToSymbolic(Eval(kids[1], inner));
-            out = Boxes.Make(BoxKind::Symbolic, {slot, body});
-            break;
-        }
-        case BoxKind::PatternMatcher: {
-            const BoxId slot = Boxes.NewSlot(Terms.InternStr("PM"));
-            const BoxId one[] = {slot};
-            out = Boxes.Make(BoxKind::Symbolic, {slot, ToSymbolic(Apply(b, one, NoTerm))});
-            break;
-        }
-        case BoxKind::Waveform: break;
-        default: {
-            const std::vector<BoxId> kids = BoxKids(b);
-            if (kids.empty()) break;
-            std::vector<BoxId> rebuilt;
-            bool changed = false;
-            for (const BoxId c : kids) {
-                rebuilt.push_back(ToSymbolic(c));
-                changed = changed || rebuilt.back() != c;
-            }
-            if (!changed) break;
-            out = Boxes.Rebuild(b, rebuilt);
-            // Check composition arity after normalizing closure children.
-            if (Boxes.IsError(out) && !Boxes.IsError(b)) Raise(Code::EvalArityMismatch, NoTerm, std::string(BoxKindName(Boxes.KindOf(b))));
-            break;
-        }
-    }
-    Symbolic[b] = out;
-    return out;
+    if (kind == CircuitKind::Group)
+        if (const auto group = LabelPath(Circuits.Str(n.Payload)); std::ranges::ends_with(path, group)) path = path.first(path.size() - group.size());
+    std::vector<Result> operands;
+    for (uint32_t i = 0; i < n.ChildCount; ++i) operands.push_back(Implant(Circuits.Child(c, i), path, slot, circuit, matched));
+    return Join(kind, operands, n.Payload, n.Form).Id;
 }
 
 } // namespace faustlens

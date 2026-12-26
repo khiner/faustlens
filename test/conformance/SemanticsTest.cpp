@@ -134,7 +134,7 @@ bool Agree(double got, double want) { return got == want || (std::isnan(got) && 
 template<class Backend> std::string Run(const Probe &p, std::vector<std::vector<double>> &got) {
     Program const prog("/probe.dsp", p.Source);
     if (!prog.Ok) {
-        const std::vector<Diagnostic> diags = prog.Diagnostics();
+        const std::vector<Diagnostic> diags = prog.Diagnostics(prog.Session);
         if (diags.empty()) return "did not evaluate";
         return std::format("did not evaluate: {}: {}", CodeName(diags.front().Code), diags.front().Payload);
     }

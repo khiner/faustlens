@@ -10,22 +10,15 @@
 
 namespace faustlens {
 
-// Root and parent path prefixes.
-inline constexpr uint8_t PathRoot = 0xFE;
-inline constexpr uint8_t PathParent = 0xFD;
-
+// One step of a label path: a group, or the label's own name at the end.
 struct PathSeg {
     std::string Name;
-    uint8_t Group = 0; // 0 `v`, 1 `h`, 2 `t`
-    bool IsGroup = true;
-    bool operator==(const PathSeg &) const = default;
-
-    bool Root() const { return IsGroup && Group == PathRoot; }
-    bool Parent() const { return IsGroup && Group == PathParent; }
+    uint8_t Group = 0; // of a group: 0 `v`, 1 `h`, 2 `t`
 };
 
-// Return path segments outermost first, including an empty leaf after a trailing group.
-std::vector<PathSeg> LabelToPath(std::string_view label);
+// Follow a label from the groups around it: `/` returns to the root, `../` leaves a group, and `h:name/` enters one.
+// The last segment is the label's own name, which is empty after a trailing group.
+void Follow(std::vector<PathSeg> &path, std::string_view label);
 
 // Return the slash-separated path in reference .sig order, innermost first.
 std::string PathText(std::span<const PathSeg>);
