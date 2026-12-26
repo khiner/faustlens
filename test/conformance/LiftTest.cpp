@@ -2,7 +2,6 @@
 #include "eval/Lift.h"
 #include "conformance/BoxCompare.h"
 #include "conformance/Sweep.h"
-#include "query/Query.h"
 #include "syntax/Printer.h"
 
 #include "doctest.h"
@@ -16,7 +15,10 @@ using namespace faustlens;
 using namespace faustlens::test;
 
 TEST_CASE("lifting requires every symbolic slot to have a visible binder") {
-    Session s;
+    struct {
+        Terms Terms;
+        Boxes Boxes;
+    } s;
     const StrId x = s.Terms.InternStr("fl_slot2");
     const BoxId ambient = s.Boxes.NewSlot(x);
     const BoxId local = s.Boxes.NewSlot(s.Terms.InternStr("y"));
@@ -39,16 +41,17 @@ TEST_CASE("the Box-to-Term lift: print it, read it back, and it is the same circ
         INFO(path.string());
         Session session;
         session.AddSearchPath(path.parent_path());
-        const auto box = session.Process(fs::weakly_canonical(path).string());
-        REQUIRE_FALSE(session.Boxes.IsError(box));
-        const auto lifted = Lift(session.Terms, session.Boxes, box);
+        Evaluator eval(session, fs::weakly_canonical(path).string());
+        const auto box = eval.Process();
+        REQUIRE_FALSE(eval.Boxes.IsError(box));
+        const auto lifted = Lift(session.Terms, eval.Boxes, box);
         REQUIRE_MESSAGE(lifted, lifted.Declined);
         const auto text = "process = " + PrintTerm(session.Terms, lifted.Term) + ";\n";
         session.SetBuffer("/lift_test.dsp", text);
-        const auto again = session.Process("/lift_test.dsp");
-        REQUIRE_FALSE(session.Boxes.IsError(again));
-        const BoxSide side{session.Boxes, session.Terms};
-        const auto same = Isomorphic(side, box, side, again);
+        Evaluator relifted(session, "/lift_test.dsp");
+        const auto again = relifted.Process();
+        REQUIRE_FALSE(relifted.Boxes.IsError(again));
+        const auto same = Isomorphic({eval.Boxes, session.Terms}, box, {relifted.Boxes, session.Terms}, again);
         CHECK_MESSAGE(same, (same ? "" : same.error()));
     }
 }
@@ -69,9 +72,10 @@ TEST_CASE("the lift takes the desugared spelling everywhere") {
         Session s;
         const std::string path = "/desugar.dsp";
         s.SetBuffer(path, c.Source);
-        const BoxId box = s.Process(path);
-        REQUIRE_FALSE(s.Boxes.IsError(box));
-        const Lifted out = Lift(s.Terms, s.Boxes, box);
+        Evaluator eval(s, path);
+        const BoxId box = eval.Process();
+        REQUIRE_FALSE(eval.Boxes.IsError(box));
+        const Lifted out = Lift(s.Terms, eval.Boxes, box);
         REQUIRE(out.Term != NoTerm);
         CHECK(std::format("process = {};", PrintTerm(s.Terms, out.Term)) == c.Lifted);
     }
@@ -81,8 +85,9 @@ TEST_CASE("the lift is partial by design, and says which node it stopped on") {
     Session s;
     const std::string path = "/partial.dsp";
     s.SetBuffer(path, "process = _ : undefined_name;");
-    const BoxId box = s.Process(path);
-    const Lifted out = Lift(s.Terms, s.Boxes, box);
+    Evaluator eval(s, path);
+    const BoxId box = eval.Process();
+    const Lifted out = Lift(s.Terms, eval.Boxes, box);
     CHECK(out.Term == NoTerm);
     CHECK(out.Declined != nullptr);
     CHECK(out.At != NoBox);
@@ -92,9 +97,10 @@ TEST_CASE("iterations are unrolled, which is what the evaluated view shows") {
     Session s;
     const std::string path = "/unroll.dsp";
     s.SetBuffer(path, "process = par(i, 3, _ * i);");
-    const BoxId box = s.Process(path);
-    REQUIRE_FALSE(s.Boxes.IsError(box));
-    const Lifted out = Lift(s.Terms, s.Boxes, box);
+    Evaluator eval(s, path);
+    const BoxId box = eval.Process();
+    REQUIRE_FALSE(eval.Boxes.IsError(box));
+    const Lifted out = Lift(s.Terms, eval.Boxes, box);
     REQUIRE(out.Term != NoTerm);
     CHECK(PrintTerm(s.Terms, out.Term) == "(_,0 : *),(_,1 : *),(_,2 : *)");
 }

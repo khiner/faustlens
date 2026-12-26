@@ -44,9 +44,6 @@ struct Vfs {
     // Invalidate the cached disk read and all returned text views.
     void Forget(const std::string &key);
 
-    // Copy an embedded library into workspace as an overlay.
-    std::expected<void, std::string> Eject(std::string_view spec, const std::filesystem::path &workspace) const;
-
     std::optional<Resolved> TryDisk(const std::filesystem::path &) const;
 };
 

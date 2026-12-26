@@ -1,105 +1,129 @@
 #include "signal/Type.h"
 
+#include "signal/Components.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <span>
 #include <utility>
 
 namespace faustlens {
 
-std::vector<Variability> InferVariability(const Signals &s) {
-    std::vector<Variability> var(s.Size(), Variability::Konst);
-
-    const auto kid = [&](SigId id, uint32_t i) { return var[s.Child(id, i)]; };
-    const auto all = [&](SigId id) {
-        Variability v = Variability::Konst;
-        for (const SigId c : s.Children(id)) v = Join(v, var[c]);
-        return v;
-    };
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (SigId id = 0; id < s.Size(); ++id) {
-            const SigNode &n = s.Get(id);
-            const Variability was = var[id];
-            Variability now = was;
-            switch (s.KindOf(id)) {
-                case SigKind::Int:
-                case SigKind::Real: now = Variability::Konst; break;
-                case SigKind::Waveform: now = Variability::Samp; break;
-                case SigKind::Input: now = Variability::Samp; break;
-
-                // Delays force sample rate independently of the index expression.
-                case SigKind::Delay1:
-                case SigKind::Delay:
-                case SigKind::Prefix: now = Variability::Samp; break;
-
-                case SigKind::BinOp: now = Join(kid(id, 0), kid(id, 1)); break;
-                case SigKind::IntCast:
-                case SigKind::BitCast:
-                case SigKind::FloatCast: now = kid(id, 0); break;
-
-                case SigKind::Select2:
-                case SigKind::Select3: now = all(id); break;
-
-                case SigKind::Attach:
-                case SigKind::Control:
-                case SigKind::Enable: now = kid(id, 0); break;
-
-                case SigKind::WRTbl: now = n.ChildCount == 4 ? Join(kid(id, 2), kid(id, 3)) : Variability::Konst; break;
-                case SigKind::RDTbl: now = Join(kid(id, 0), kid(id, 1)); break;
-                case SigKind::Gen: now = kid(id, 0); break;
-
-                case SigKind::Button:
-                case SigKind::Checkbox:
-                case SigKind::VSlider:
-                case SigKind::HSlider:
-                case SigKind::NumEntry: now = Variability::Block; break;
-                // Meter the third child at block rate or faster.
-                case SigKind::VBargraph:
-                case SigKind::HBargraph: now = Join(kid(id, 2), Variability::Block); break;
-
-                case SigKind::Soundfile: now = Variability::Block; break;
-                case SigKind::SoundfileLength:
-                case SigKind::SoundfileRate: now = Join(kid(id, 1), Variability::Block); break;
-                case SigKind::SoundfileBuffer: now = Variability::Samp; break;
-
-                // Assume nullary foreign functions vary per sample, as rand does.
-                case SigKind::FFun: now = n.ChildCount == 0 ? Variability::Samp : all(id); break;
-                case SigKind::FConst: now = Variability::Konst; break;
-                case SigKind::FVar: now = Variability::Block; break;
-
-                case SigKind::Rec: now = all(id); break;
-                case SigKind::Proj: now = var[s.Child(id, 0)]; break;
-
-                case SigKind::Extended: {
-                    switch (Ext(n.Form)) {
-                        case Ext::AssertBounds: now = kid(id, 2); break;
-                        // Bounds are compile-time constants.
-                        case Ext::Lowest:
-                        case Ext::Highest: now = Variability::Konst; break;
-                        default: now = all(id); break;
-                    }
-                    break;
-                }
-
-                // Use sample rate for error nodes to preserve downstream scheduling.
-                case SigKind::Error: now = Variability::Samp; break;
-                default: break;
-            }
-            if (now != was) {
-                var[id] = now;
-                changed = true;
-            }
-        }
+bool KeepsNature(Ext e) {
+    switch (e) {
+        case Ext::Abs:
+        case Ext::Min:
+        case Ext::Max:
+        case Ext::Pow:
+        // Preserve the missing asin floatCast in reference asinprim.hh.
+        case Ext::Asin: return true;
+        default: return false;
     }
-    return var;
 }
 
 namespace {
+
+Nature NatureOf(const Signals &s, const std::vector<Nature> &of, SigId id) {
+    const Node &n = s.Get(id);
+    const auto kid = [&](uint32_t i) { return of[s.Child(id, i)]; };
+    switch (s.KindOf(id)) {
+        case SigKind::Real:
+        case SigKind::Input:
+        case SigKind::FloatCast:
+        case SigKind::Button:
+        case SigKind::Checkbox:
+        case SigKind::VSlider:
+        case SigKind::HSlider:
+        case SigKind::NumEntry:
+        case SigKind::VBargraph:
+        case SigKind::HBargraph:
+        case SigKind::SoundfileBuffer: return Nature::Real;
+
+        // Use Form to distinguish integer and real waveform literals stored as doubles.
+        case SigKind::Waveform:
+        case SigKind::FConst:
+        case SigKind::FVar:
+        case SigKind::FFun: return n.Form == 0 ? Nature::Int : Nature::Real;
+
+        case SigKind::Delay1:
+        case SigKind::Delay:
+        case SigKind::Attach:
+        case SigKind::Control:
+        case SigKind::RDTbl:
+        case SigKind::Gen: return kid(0);
+        case SigKind::WRTbl: return kid(1);
+        case SigKind::Prefix: return Join(kid(0), kid(1));
+        case SigKind::Select2: return Join(kid(1), kid(2));
+
+        case SigKind::BinOp: {
+            const BinOpCode b = BinOpCode(n.Form);
+            if (IsComparison(b) || IsBitwise(b)) return Nature::Int;
+            return b == BinOpCode::Div ? Nature::Real : Join(kid(0), kid(1));
+        }
+        case SigKind::Extended: {
+            Nature all = KeepsNature(Ext(n.Form)) ? Nature::Int : Nature::Real;
+            for (const SigId c : s.Children(id)) all = Join(all, of[c]);
+            return all;
+        }
+
+        case SigKind::Proj: return n.Payload < s.Get(s.Child(id, 0)).ChildCount ? of[s.DefinitionOf(id)] : Nature::Int;
+        default: return Nature::Int;
+    }
+}
+
+Variability VariabilityOf(const Signals &s, const std::vector<Variability> &of, SigId id) {
+    const Node &n = s.Get(id);
+    const auto kid = [&](uint32_t i) { return of[s.Child(id, i)]; };
+    switch (s.KindOf(id)) {
+        // Delays force sample rate independently of the index expression.
+        case SigKind::Waveform:
+        case SigKind::Input:
+        case SigKind::Delay1:
+        case SigKind::Delay:
+        case SigKind::Prefix:
+        case SigKind::SoundfileBuffer: return Variability::Samp;
+
+        case SigKind::Button:
+        case SigKind::Checkbox:
+        case SigKind::VSlider:
+        case SigKind::HSlider:
+        case SigKind::NumEntry:
+        case SigKind::Soundfile:
+        case SigKind::FVar: return Variability::Block;
+        // Meter the third child at block rate or faster.
+        case SigKind::VBargraph:
+        case SigKind::HBargraph: return Join(kid(2), Variability::Block);
+        case SigKind::SoundfileLength:
+        case SigKind::SoundfileRate: return Join(kid(1), Variability::Block);
+
+        case SigKind::Attach:
+        case SigKind::Control: return kid(0);
+        case SigKind::WRTbl: return n.ChildCount == 4 ? Join(kid(2), kid(3)) : Variability::Konst;
+
+        // Assume nullary foreign functions vary per sample, as rand does.
+        case SigKind::FFun:
+            if (n.ChildCount == 0) return Variability::Samp;
+            break;
+        case SigKind::Extended:
+            if (Ext(n.Form) == Ext::AssertBounds) return kid(2);
+            // Bounds are compile-time constants.
+            if (Ext(n.Form) == Ext::Lowest || Ext(n.Form) == Ext::Highest) return Variability::Konst;
+            break;
+        default: break;
+    }
+    Variability all = Variability::Konst;
+    for (const SigId c : s.Children(id)) all = Join(all, of[c]);
+    return all;
+}
+
+// Raise types from the lowest until none changes. Operands have lower ids than their readers, except the branches of a group.
+template<class T> void Settle(const Signals &s, std::span<const SigId> nodes, std::vector<T> &of, T (*type)(const Signals &, const std::vector<T> &, SigId)) {
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const SigId id : nodes) changed |= std::exchange(of[id], type(s, of, id)) != of[id];
+    }
+}
 
 const Interval Top{};
 constexpr double Inf = HUGE_VAL;
@@ -107,18 +131,7 @@ constexpr double Inf = HUGE_VAL;
 // Bounds describe exact arithmetic over this many samples, after which an int32 counter has wrapped.
 constexpr double Horizon = 2147483648.0;
 
-// Bounds affine in time: lo(t) = A0 + A1*t and hi(t) = B0 + B1*t for t in [0, Horizon].
-// With a rate, an accumulator's bound reaches a fixed point instead of widening to infinity.
-struct Aff {
-    double A0 = std::numeric_limits<double>::quiet_NaN(), A1 = 0;
-    double B0 = std::numeric_limits<double>::quiet_NaN(), B1 = 0;
-    int Lsb = 0;
-
-    bool IsEmpty() const { return std::isnan(A0) || std::isnan(B0); }
-    bool IsConst() const { return A1 == 0 && B1 == 0; }
-    double Lo(double t) const { return A1 == 0 ? A0 : A0 + A1 * t; }
-    double Hi(double t) const { return B1 == 0 ? B0 : B0 + B1 * t; }
-};
+using Aff = AffineBounds;
 
 Aff Lift(const Interval &x) { return x.IsEmpty() ? Aff{} : Aff{x.Lo, 0, x.Hi, 0, x.Lsb}; }
 
@@ -244,31 +257,23 @@ Aff FloatCast(const Aff &x) {
     return r;
 }
 
-// Match the saturating intCast around shifts and bitwise operators.
 Aff Arithmetic(BinOpCode b, const Aff &x, const Aff &y) {
-    const auto cast = [](Interval (*f)(const Interval &, const Interval &)) {
-        return [f](const Interval &a, const Interval &c) { return ivl::IntCast(f(a, c)); };
+    // Index by operator, with null entries handled below.
+    constexpr Interval (*Binary[])(const Interval &, const Interval &) = {
+        nullptr /*Add*/, nullptr /*Sub*/, nullptr /*Mul*/, nullptr /*Div*/, ivl::Mod, ivl::Lsh, ivl::ARsh, ivl::LRsh, ivl::Gt,
+        ivl::Lt,         ivl::Ge,         ivl::Le,         ivl::Eq,         ivl::Ne,  ivl::And, ivl::Or,   ivl::Xor,
     };
+    static_assert(std::size(Binary) == size_t(BinOpCode::Count_));
     switch (b) {
         case BinOpCode::Add: return Add(x, y);
         case BinOpCode::Sub: return Sub(x, y);
         case BinOpCode::Mul: return MulDiv(x, y, false);
         case BinOpCode::Div: return MulDiv(x, y, true);
-        case BinOpCode::Rem: return Collapse(ivl::Mod, x, y);
-        case BinOpCode::LeftShift: return Collapse(cast(ivl::Lsh), x, y);
-        case BinOpCode::RightShift: return Collapse(cast(ivl::ARsh), x, y);
-        case BinOpCode::LRightShift: return Collapse(cast(ivl::LRsh), x, y);
-        case BinOpCode::GT: return Collapse(ivl::Gt, x, y);
-        case BinOpCode::LT: return Collapse(ivl::Lt, x, y);
-        case BinOpCode::GE: return Collapse(ivl::Ge, x, y);
-        case BinOpCode::LE: return Collapse(ivl::Le, x, y);
-        case BinOpCode::EQ: return Collapse(ivl::Eq, x, y);
-        case BinOpCode::NE: return Collapse(ivl::Ne, x, y);
-        case BinOpCode::AND: return Collapse(cast(ivl::And), x, y);
-        case BinOpCode::OR: return Collapse(cast(ivl::Or), x, y);
-        case BinOpCode::XOR: return Collapse(cast(ivl::Xor), x, y);
-        default: return Lift(Top);
+        default: break;
     }
+    // Match the saturating intCast around shifts and bitwise operators.
+    if (IsBitwise(b)) return Collapse([f = Binary[size_t(b)]](const Interval &p, const Interval &q) { return ivl::IntCast(f(p, q)); }, x, y);
+    return Collapse(Binary[size_t(b)], x, y);
 }
 
 // Index by Ext, with null entries handled in Extended. Round shares the reference's rint bounds.
@@ -291,16 +296,25 @@ constexpr Interval (*Unary[])(const Interval &) = {
 };
 static_assert(std::size(Unary) == size_t(Ext::Count_));
 
-// Solve recursive groups one strongly connected component at a time, dependencies first.
+// The recursive groups that depend on each other, and the nodes that depend on them and on no later component.
+struct Component {
+    std::vector<SigId> Branches; // the definitions of every group, with one row each
+    size_t Row = 0; // the first of those rows
+    std::vector<SigId> Inner; // nodes that a branch depends on
+    std::vector<SigId> Readers; // the remaining nodes, which need evaluating only once
+};
+
+// Bound recursive groups one component at a time, dependencies first.
 struct IntervalSolver {
     const Signals &S;
-    std::vector<Aff> Val;
-    // One bound per branch of each recursive group, indexed by group id.
-    std::vector<std::vector<Aff>> Rows;
-    // Certified descending-probe bounds serve as widening thresholds.
-    std::vector<std::vector<std::pair<Aff, bool>>> Probes;
+    std::vector<Aff> &Val;
+    std::vector<Aff> &Rows; // one bound per branch of each recursive group
+    std::vector<uint32_t> &FirstRow; // by group id
 
-    explicit IntervalSolver(const Signals &s) : S(s), Val(s.Size()), Rows(s.Size()), Probes(s.Size()) {}
+    // Evaluate nodes whose ids ascend, so operands come first.
+    void Eval(std::span<const SigId> nodes) {
+        for (const SigId id : nodes) Val[id] = Eval(id);
+    }
 
     Aff Extended(SigId id) const {
         const Ext e = Ext(S.Get(id).Form);
@@ -326,14 +340,14 @@ struct IntervalSolver {
     }
 
     Aff Eval(SigId id) const {
-        const SigNode &n = S.Get(id);
+        const Node &n = S.Get(id);
         const auto k = [&](uint32_t i) -> const Aff & { return Val[S.Child(id, i)]; };
         switch (S.KindOf(id)) {
             case SigKind::Int: return Lift(ivl::IntNum(S.IntValue(id)));
-            case SigKind::Real: return Lift(ivl::RealNum(S.RealValue(id)));
+            case SigKind::Real: return Lift(Singleton(S.RealValue(id)));
             case SigKind::Waveform: {
                 Aff r;
-                for (const double v : S.WaveformAt(n.Aux)) r = Join(r, Lift(n.Form == 0 ? ivl::IntNum(int64_t(v)) : ivl::RealNum(v)));
+                for (const double v : S.WaveformAt(n.Aux)) r = Join(r, Lift(n.Form == 0 ? ivl::IntNum(int64_t(v)) : Singleton(v)));
                 return r;
             }
 
@@ -351,16 +365,12 @@ struct IntervalSolver {
             case SigKind::BinOp: return Arithmetic(BinOpCode(n.Form), k(0), k(1));
             case SigKind::IntCast: return IntCast(k(0));
             case SigKind::FloatCast: return FloatCast(k(0));
-            // A reinterpreted encoding is unrelated to the numeric range of its source.
-            case SigKind::BitCast: return k(0).IsEmpty() ? Aff{} : Lift(Interval{-9223372036854775808.0, 9223372036854775807.0, 0});
 
             // Merge branch intervals independently of the selector.
             case SigKind::Select2: return Join(k(1), k(2));
-            case SigKind::Select3: return Join(Join(k(1), k(2)), k(3));
 
             case SigKind::Attach:
             case SigKind::Control:
-            case SigKind::Enable:
             case SigKind::Gen: return k(0);
 
             case SigKind::WRTbl: return n.ChildCount == 4 ? Join(k(1), k(3)) : k(1);
@@ -383,213 +393,196 @@ struct IntervalSolver {
             case SigKind::Extended: return Extended(id);
 
             case SigKind::Proj: {
-                const std::vector<Aff> &row = Rows[S.Child(id, 0)];
-                return n.Payload < row.size() ? row[n.Payload] : Lift(Top);
+                const SigId group = S.Child(id, 0);
+                return n.Payload < S.Get(group).ChildCount ? Rows[FirstRow[group] + n.Payload] : Lift(Top);
             }
             default: return Lift(Top);
         }
     }
 
-    // Recompute the nodes that read the component, then return each member's branch bounds.
-    std::vector<std::vector<Aff>> Step(std::span<const SigId> members, std::span<const SigId> moving) {
-        for (const SigId id : moving) Val[id] = Eval(id);
-        std::vector<std::vector<Aff>> fresh;
-        for (const SigId g : members) {
-            fresh.emplace_back();
-            for (const SigId branch : S.Children(g)) fresh.back().push_back(Val[branch]);
-        }
-        return fresh;
-    }
+    std::span<Aff> RowsOf(const Component &c) { return std::span(Rows).subspan(c.Row, c.Branches.size()); }
 
     // Replace the rows by one round of evaluation and report whether every bound stayed or shrank.
-    bool Round(std::span<const SigId> members, std::span<const SigId> moving, bool widen) {
-        std::vector<std::vector<Aff>> fresh = Step(members, moving);
+    // Bounds that grow are widened when thresholds are given.
+    bool Round(const Component &c, const std::vector<Aff> *thresholds = nullptr) {
+        Eval(c.Inner);
+        const std::span<Aff> rows = RowsOf(c);
         bool done = true;
-        for (size_t m = 0; m < members.size(); ++m) {
-            std::vector<Aff> &row = Rows[members[m]];
-            for (size_t b = 0; b < row.size(); ++b) {
-                if (widen) fresh[m][b] = WidenBranch(members[m], b, row[b], fresh[m][b]);
-                if (!LessEq(fresh[m][b], row[b])) done = false;
-            }
-            row = std::move(fresh[m]);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            Aff fresh = Val[c.Branches[i]];
+            if (thresholds) fresh = WidenBranch(thresholds->empty() ? Aff{} : (*thresholds)[i], rows[i], fresh);
+            done = LessEq(fresh, rows[i]) && done;
+            rows[i] = fresh;
         }
         return done;
     }
 
-    Aff WidenBranch(SigId group, size_t branch, const Aff &old, const Aff &fresh) const {
+    void Narrow(const Component &c) {
+        for (int narrow = 0; narrow < MaxNarrowing && !Round(c); ++narrow) {}
+    }
+
+    static Aff WidenBranch(const Aff &threshold, const Aff &old, const Aff &fresh) {
         if (old.IsEmpty() || fresh.IsEmpty()) return fresh;
         const bool lo = fresh.Lo(0) < old.Lo(0) || fresh.Lo(Horizon) < old.Lo(Horizon);
         const bool hi = fresh.Hi(0) > old.Hi(0) || fresh.Hi(Horizon) > old.Hi(Horizon);
         if (!lo && !hi) return fresh;
-        const auto &[probe, certified] = Probes[group][branch];
-        if (certified && fresh.IsConst() && old.IsConst() && !probe.IsEmpty() && probe.IsConst()) {
+        if (fresh.IsConst() && old.IsConst() && !threshold.IsEmpty() && threshold.IsConst()) {
             const Interval f = Hull(fresh);
-            if (probe.A0 <= f.Lo && f.Hi <= probe.B0) {
+            if (threshold.A0 <= f.Lo && f.Hi <= threshold.B0) {
                 Aff r = fresh;
-                if (lo) r.A0 = probe.A0;
-                if (hi) r.B0 = probe.B0;
-                r.Lsb = std::min(fresh.Lsb, probe.Lsb);
+                if (lo) r.A0 = threshold.A0;
+                if (hi) r.B0 = threshold.B0;
+                r.Lsb = std::min(fresh.Lsb, threshold.Lsb);
                 return r;
             }
         }
         return Widen(old, fresh, lo, hi);
     }
 
-    // Test whether a positive, then a symmetric, seed is a post-fixed point, and tighten a certified one.
-    void Probe(std::span<const SigId> members, std::span<const SigId> moving) {
+    // Test whether a positive, then a symmetric, seed encloses its own next round.
+    // Return tightened bounds from such a seed, or nothing.
+    std::vector<Aff> Thresholds(const Component &c) {
         constexpr double Big = 1073741824.0;
-        bool certified = false;
         for (const Interval &seed : {Interval{0, Big, 0}, Interval{-Big, Big, 0}}) {
-            for (const SigId g : members) Rows[g].assign(S.Get(g).ChildCount, Lift(seed));
-            std::vector<std::vector<Aff>> fresh = Step(members, moving);
-            certified = true;
-            for (size_t m = 0; m < members.size(); ++m) {
-                for (const Aff &v : fresh[m]) certified = certified && LessEq(v, Lift(seed));
-                Rows[members[m]] = std::move(fresh[m]);
-            }
-            if (certified) break;
+            std::ranges::fill(RowsOf(c), Lift(seed));
+            if (!Round(c)) continue;
+            Narrow(c);
+            const std::span<Aff> rows = RowsOf(c);
+            return {rows.begin(), rows.end()};
         }
-        if (certified)
-            for (int narrow = 0; narrow < MaxNarrowing && !Round(members, moving, false); ++narrow) {}
-        for (const SigId g : members) {
-            Probes[g].clear();
-            for (const Aff &v : Rows[g]) Probes[g].emplace_back(v, certified);
-        }
+        return {};
     }
 
-    void Solve(std::span<const SigId> members, std::span<const SigId> moving) {
-        Probe(members, moving);
-        for (const SigId g : members) Rows[g].assign(S.Get(g).ChildCount, Aff{});
+    void Solve(const Component &c) {
+        const std::vector<Aff> thresholds = Thresholds(c);
+        std::ranges::fill(RowsOf(c), Aff{});
         bool done = false;
-        for (int iteration = 1; !done && iteration <= MaxIterations; ++iteration) done = Round(members, moving, iteration > WidenAfter);
-        if (!done) {
-            for (const SigId g : members) Rows[g].assign(S.Get(g).ChildCount, Lift(Interval{-Inf, Inf}));
-        } else {
-            for (int narrow = 0; narrow < MaxNarrowing && !Round(members, moving, false); ++narrow) {}
-        }
-        // Evaluate every reader against the final rows.
-        for (const SigId id : moving) Val[id] = Eval(id);
+        for (int round = 1; !done && round <= MaxRounds; ++round) done = Round(c, round > WidenAfter ? &thresholds : nullptr);
+        if (done) Narrow(c);
+        else std::ranges::fill(RowsOf(c), Lift(Interval{-Inf, Inf}));
+        // Evaluate every node against the final rows.
+        Eval(c.Inner);
+        Eval(c.Readers);
     }
 
-    static constexpr int WidenAfter = 8, MaxNarrowing = 3, MaxIterations = 1000;
-};
+    static constexpr int WidenAfter = 8, MaxNarrowing = 3, MaxRounds = 1000;
 
-// Order recursive groups into strongly connected components, dependencies first.
-struct Components {
-    std::vector<std::vector<SigId>> Members;
-    // The highest component each node reads, or -1.
-    std::vector<int32_t> Level;
-
-    explicit Components(const Signals &s) : Level(s.Size(), -1) {
-        const SigId n = s.Size();
-        std::vector<uint8_t> reads(n, 0);
+    // Infer nodes that depend only on each other and on nodes already inferred.
+    void Infer(std::span<const SigId> nodes) {
+        // The group of each new recursive node, as an index into groups.
+        constexpr uint32_t None = Components::None;
+        std::vector<uint32_t> group_at(S.Size(), None);
         std::vector<SigId> groups;
-        for (SigId id = 0; id < n; ++id) {
-            if (s.KindOf(id) == SigKind::Rec) {
-                if (s.Get(id).ChildCount != 0) groups.push_back(id);
-            } else if (s.KindOf(id) == SigKind::Proj) {
-                reads[id] = 1;
-            } else {
-                for (const SigId c : s.Children(id)) reads[id] |= reads[c];
-            }
+        for (const SigId id : nodes) {
+            if (S.KindOf(id) != SigKind::Rec) continue;
+            group_at[id] = uint32_t(groups.size());
+            groups.push_back(id);
         }
+        const auto group_of = [&](SigId id) { return S.KindOf(id) == SigKind::Proj ? group_at[S.Child(id, 0)] : None; };
 
-        // Each group depends on the groups whose projections its branches reach.
-        std::vector<std::vector<SigId>> deps(n);
-        std::vector<SigId> stamp(n, NoSig), stack;
-        for (const SigId g : groups) {
-            stack.assign(s.Children(g).begin(), s.Children(g).end());
-            while (!stack.empty()) {
-                const SigId id = stack.back();
-                stack.pop_back();
-                if (!reads[id] || stamp[id] == g) continue;
-                stamp[id] = g;
-                if (s.KindOf(id) == SigKind::Proj) {
-                    const SigId target = s.Child(id, 0);
-                    if (s.KindOf(target) == SigKind::Rec && s.Get(target).ChildCount != 0) deps[g].push_back(target);
-                } else {
-                    for (const SigId c : s.Children(id)) stack.push_back(c);
-                }
-            }
+        // A group depends on the groups whose projections its branches reach.
+        std::vector<uint8_t> recursive(S.Size(), 0);
+        for (const SigId id : nodes) {
+            if (S.KindOf(id) == SigKind::Rec) continue;
+            recursive[id] = group_of(id) != None;
+            if (S.KindOf(id) != SigKind::Proj)
+                for (const SigId c : S.Children(id)) recursive[id] |= recursive[c];
         }
-
-        // Tarjan's algorithm emits a component after every component it depends on.
-        std::vector<int32_t> index(n, -1), low(n, 0), component(n, -1);
-        std::vector<uint8_t> on_stack(n, 0);
-        std::vector<SigId> open;
-        struct Frame {
-            SigId Group;
-            size_t Next;
+        std::vector<std::vector<uint32_t>> reads(groups.size());
+        IdSet seen(S.Size());
+        std::vector<SigId> stack;
+        const auto walk = [&](SigId group, auto visit) {
+            stack.assign_range(S.Children(group));
+            Walk(S, stack, [&](SigId id) { return visit(id) && S.KindOf(id) != SigKind::Proj; });
         };
-        std::vector<Frame> frames;
-        int32_t counter = 0;
-        for (const SigId root : groups) {
-            if (index[root] >= 0) continue;
-            frames.push_back({root, 0});
-            while (!frames.empty()) {
-                const SigId g = frames.back().Group;
-                if (frames.back().Next == 0) {
-                    index[g] = low[g] = counter++;
-                    open.push_back(g);
-                    on_stack[g] = 1;
-                }
-                if (frames.back().Next < deps[g].size()) {
-                    const SigId d = deps[g][frames.back().Next++];
-                    if (index[d] < 0) frames.push_back({d, 0});
-                    else if (on_stack[d]) low[g] = std::min(low[g], index[d]);
-                    continue;
-                }
-                if (low[g] == index[g]) {
-                    Members.emplace_back();
-                    SigId m;
-                    do {
-                        m = open.back();
-                        open.pop_back();
-                        on_stack[m] = 0;
-                        component[m] = int32_t(Members.size() - 1);
-                        Members.back().push_back(m);
-                    } while (m != g);
-                }
-                frames.pop_back();
-                if (!frames.empty()) low[frames.back().Group] = std::min(low[frames.back().Group], low[g]);
-            }
+        for (uint32_t g = 0; g < groups.size(); ++g) {
+            seen.Clear();
+            walk(groups[g], [&](SigId id) {
+                if (!recursive[id] || !seen.Insert(id)) return false;
+                if (const uint32_t read = group_of(id); read != None) reads[g].push_back(read);
+                return true;
+            });
         }
+        const Components order(reads);
 
-        for (SigId id = 0; id < n; ++id) {
-            if (s.KindOf(id) == SigKind::Rec) continue;
-            if (s.KindOf(id) == SigKind::Proj) {
-                Level[id] = component[s.Child(id, 0)];
-            } else {
-                for (const SigId c : s.Children(id)) Level[id] = std::max(Level[id], Level[c]);
+        // Give each node the last component it depends on.
+        std::vector<uint32_t> last(S.Size(), None);
+        const auto later = [](uint32_t a, uint32_t b) { return a == None ? b : b == None ? a : std::max(a, b); };
+        for (const SigId id : nodes) {
+            if (const uint32_t g = group_of(id); g != None) last[id] = order.Of[g];
+            else if (S.KindOf(id) != SigKind::Proj && S.KindOf(id) != SigKind::Rec)
+                for (const SigId c : S.Children(id)) last[id] = later(last[id], last[c]);
+        }
+        std::vector<Component> components(order.Members.size());
+        IdSet inner(S.Size());
+        for (uint32_t c = 0; c < components.size(); ++c) {
+            components[c].Row = Rows.size();
+            for (const uint32_t g : order.Members[c]) {
+                FirstRow[groups[g]] = uint32_t(Rows.size());
+                Rows.resize(Rows.size() + S.Get(groups[g]).ChildCount);
+                components[c].Branches.append_range(S.Children(groups[g]));
+                walk(groups[g], [&](SigId id) { return last[id] == c && inner.Insert(id); });
             }
         }
+        for (const SigId id : nodes) {
+            if (S.KindOf(id) == SigKind::Rec) continue;
+            if (last[id] == None) Val[id] = Eval(id);
+            else (inner.contains(id) ? components[last[id]].Inner : components[last[id]].Readers).push_back(id);
+        }
+        for (const Component &c : components) Solve(c);
     }
 };
 
 } // namespace
 
-std::vector<Interval> InferIntervals(const Signals &s) {
-    const Components components(s);
-    std::vector<std::vector<SigId>> moving(components.Members.size());
-    IntervalSolver solver(s);
-    for (SigId id = 0; id < s.Size(); ++id) {
-        if (s.KindOf(id) == SigKind::Rec) continue;
-        if (components.Level[id] < 0) solver.Val[id] = solver.Eval(id);
-        else moving[size_t(components.Level[id])].push_back(id);
-    }
-    for (size_t c = 0; c < components.Members.size(); ++c) solver.Solve(components.Members[c], moving[c]);
-
-    std::vector<Interval> iv(s.Size(), Top);
-    for (SigId id = 0; id < s.Size(); ++id) {
-        if (s.KindOf(id) != SigKind::Rec) {
-            iv[id] = Hull(solver.Val[id]);
-        } else if (s.Get(id).ChildCount != 0) {
-            Interval merged = Interval::Empty();
-            for (const SigId branch : s.Children(id)) merged = Reunion(merged, Hull(solver.Val[branch]));
-            iv[id] = merged;
+template<class T> std::vector<SigId> Types::Table<T>::Extend(const Signals &s, std::span<const SigId> roots) {
+    enum : uint8_t { No, Yes, New };
+    Of.resize(s.Size());
+    Known.resize(s.Size(), No);
+    std::vector<SigId> stack(roots.begin(), roots.end());
+    SigId first = SigId(s.Size());
+    size_t count = 0;
+    Walk(s, stack, [&](SigId id) {
+        if (Known[id] != No) return false;
+        Known[id] = New;
+        first = std::min(first, id);
+        ++count;
+        return true;
+    });
+    std::vector<SigId> found;
+    found.reserve(count);
+    for (SigId id = first; found.size() < count; ++id)
+        if (Known[id] == New) {
+            Known[id] = Yes;
+            found.push_back(id);
         }
+    return found;
+}
+
+const std::vector<Nature> &Types::Natures(std::span<const SigId> roots) {
+    Settle(S, NatureTable.Extend(S, roots), NatureTable.Of, NatureOf);
+    return NatureTable.Of;
+}
+
+const std::vector<Variability> &Types::Variabilities(std::span<const SigId> roots) {
+    Settle(S, VariabilityTable.Extend(S, roots), VariabilityTable.Of, VariabilityOf);
+    return VariabilityTable.Of;
+}
+
+const std::vector<Interval> &Types::Intervals(std::span<const SigId> roots) {
+    const std::vector<SigId> nodes = IntervalTable.Extend(S, roots);
+    std::vector<Interval> &of = IntervalTable.Of;
+    Bounds.resize(S.Size());
+    FirstRow.resize(S.Size());
+    IntervalSolver{S, Bounds, Rows, FirstRow}.Infer(nodes);
+    for (const SigId id : nodes)
+        if (S.KindOf(id) != SigKind::Rec) of[id] = Hull(Bounds[id]);
+    for (const SigId id : nodes) {
+        if (S.KindOf(id) != SigKind::Rec) continue;
+        of[id] = Interval::Empty();
+        for (const SigId branch : S.Children(id)) of[id] = Reunion(of[id], of[branch]);
     }
-    return iv;
+    return of;
 }
 
 } // namespace faustlens

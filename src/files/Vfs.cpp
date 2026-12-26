@@ -86,17 +86,4 @@ std::optional<std::string_view> Vfs::Read(const std::string &key) const {
     return std::nullopt;
 }
 
-std::expected<void, std::string> Vfs::Eject(std::string_view spec, const std::filesystem::path &workspace) const {
-    const auto it = Embedded.find(spec);
-    if (it == Embedded.end()) return std::unexpected(std::format("no embedded library named {}", spec));
-    const auto out = workspace / std::filesystem::path(std::string(spec));
-    std::error_code ec;
-    std::filesystem::create_directories(out.parent_path(), ec);
-    std::ofstream f(out, std::ios::binary);
-    if (!f) return std::unexpected(std::format("could not open {} for writing", out.string()));
-    f.write(it->second.data(), std::streamsize(it->second.size()));
-    if (!f.good()) return std::unexpected(std::format("could not write {}", out.string()));
-    return {};
-}
-
 } // namespace faustlens

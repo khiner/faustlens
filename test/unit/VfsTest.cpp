@@ -1,35 +1,13 @@
 #include "files/Vfs.h"
 #include "files/Stdlib.h"
+#include "unit/TempDir.h"
 
 #include "doctest.h"
 
-#include <filesystem>
-#include <fstream>
 #include <string>
 
 using namespace faustlens;
-
-namespace fs = std::filesystem;
-
-namespace {
-
-struct TempDir {
-    fs::path Path;
-    explicit TempDir(const char *name) : Path(fs::temp_directory_path() / name) {
-        fs::remove_all(Path);
-        fs::create_directories(Path);
-    }
-    ~TempDir() { fs::remove_all(Path); }
-
-    fs::path Write(const std::string &rel, std::string_view text) const {
-        const fs::path p = Path / rel;
-        fs::create_directories(p.parent_path());
-        std::ofstream(p, std::ios::binary) << text;
-        return p;
-    }
-};
-
-} // namespace
+using test::TempDir;
 
 TEST_CASE("the embedded standard library is path-keyed and recursive") {
     const auto entries = EmbeddedStdlib();
@@ -53,8 +31,6 @@ TEST_CASE("the embedded standard library is path-keyed and recursive") {
         REQUIRE(r.has_value());
         CHECK(r->Text == vfs.Resolve(path, "")->Text);
     }
-
-    CHECK(std::string_view(EmbeddedStdlibSha()).size() == 40);
 }
 
 TEST_CASE("an open buffer shadows everything below it") {
@@ -82,13 +58,13 @@ TEST_CASE("the importing file's own directory comes before the search path") {
     Vfs vfs;
     vfs.AddSearchPath(dir.Path / "elsewhere");
 
-    const auto from_dsp = vfs.Resolve("music.lib", importer.string());
+    const auto from_dsp = vfs.Resolve("music.lib", importer);
     REQUIRE(from_dsp.has_value());
     CHECK(from_dsp->Origin == Origin::ImportingDirectory);
     CHECK(from_dsp->Text == "local = 1;\n");
 
     const auto other = dir.Write("other/thing.dsp", "");
-    const auto from_search = vfs.Resolve("music.lib", other.string());
+    const auto from_search = vfs.Resolve("music.lib", other);
     REQUIRE(from_search.has_value());
     CHECK(from_search->Origin == Origin::SearchPath);
     CHECK(from_search->Text == "shared = 2;\n");
@@ -112,7 +88,7 @@ TEST_CASE("buffer-only imports preserve registered paths and exclude disk files"
     vfs.AllowDiskReads = false;
     vfs.AddSearchPath(dir.Path);
     CHECK_FALSE(vfs.Resolve("disk.lib", ""));
-    CHECK_FALSE(vfs.Read(disk.string()));
+    CHECK_FALSE(vfs.Read(disk));
     vfs.SetBuffer((dir.Path / "buffer.lib").string(), "x=2;");
     for (const auto &importer : {std::string{}, (dir.Path / "main.dsp").string()}) {
         const auto resolved{vfs.Resolve("sub/../buffer.lib", importer)};
@@ -123,17 +99,4 @@ TEST_CASE("buffer-only imports preserve registered paths and exclude disk files"
     vfs.SetBuffer("sub/../buffer.lib", "x=3;");
     CHECK(vfs.Resolve("sub/../buffer.lib", "")->Key == "sub/../buffer.lib");
     CHECK(vfs.Resolve("stdfaust.lib", "")->Origin == Origin::EmbeddedStdlib);
-}
-
-TEST_CASE("ejecting writes an embedded library into the workspace") {
-    const TempDir workspace("faustlens_vfs_eject");
-    Vfs vfs;
-    REQUIRE(vfs.Eject("dx7/operator.lib", workspace.Path));
-    CHECK(fs::is_regular_file(workspace.Path / "dx7" / "operator.lib"));
-    CHECK(!vfs.Eject("no/such.lib", workspace.Path));
-
-    vfs.AddSearchPath(workspace.Path);
-    const auto r = vfs.Resolve("dx7/operator.lib", "");
-    REQUIRE(r.has_value());
-    CHECK(r->Origin == Origin::SearchPath);
 }

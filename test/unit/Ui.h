@@ -10,9 +10,7 @@ namespace faustlens::test {
 inline const UiNode *Widget(const UiNode &tree, std::string_view label) {
     const UiNode *found = nullptr;
     ForEachWidget(tree, [&](const UiNode &n) {
-        if (n.Label != label) return true;
-        found = &n;
-        return false;
+        if (!found && n.Label == label) found = &n;
     });
     return found;
 }

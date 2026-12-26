@@ -8,7 +8,7 @@ namespace {
 
 // Return the reference spelling used for node comparison.
 std::string OpName(const Signals &s, SigId id) {
-    const SigNode &n = s.Get(id);
+    const Node &n = s.Get(id);
     switch (s.KindOf(id)) {
         case SigKind::BinOp: return std::string(BinOpName(BinOpCode(n.Form)));
         case SigKind::Extended: return std::string(ExtName(Ext(n.Form)));
@@ -17,9 +17,7 @@ std::string OpName(const Signals &s, SigId id) {
         case SigKind::Prefix: return "prefix";
         case SigKind::IntCast: return "int";
         case SigKind::FloatCast: return "float";
-        case SigKind::BitCast: return "bit";
         case SigKind::Select2: return "select2";
-        case SigKind::Select3: return "select3";
         case SigKind::RDTbl: return "sigRDTbl";
         case SigKind::WRTbl: return n.ChildCount == 2 ? "WRTbl2p" : "sigWRTbl4p";
         case SigKind::Gen: return "sigGen";
@@ -36,7 +34,6 @@ std::string OpName(const Signals &s, SigId id) {
         case SigKind::SoundfileBuffer: return "buffer";
         case SigKind::Attach: return "attach";
         case SigKind::Control: return "control";
-        case SigKind::Enable: return "enable";
         case SigKind::FFun: return std::string(s.Str(n.Payload));
         case SigKind::Proj: return std::format("proj{}", n.Payload);
         case SigKind::Rec: return "letrec";
@@ -89,24 +86,10 @@ struct Comparer {
         return out.empty() ? "/" : out;
     }
 
-    const SigTerm &Resolve(const SigTerm &t) const { return t.Kind == SigTerm::Kind::Id ? F.Defs[t.I] : t; }
+    const SigTerm &Resolve(const SigTerm &t) const { return t.Kind == SigTerm::Kind::Id ? F.Defs.at(size_t(t.I)) : t; }
 
     bool No(SigId a, const SigTerm &b, std::string_view what) {
-        if (Why.empty()) {
-            const std::string mine = a == NoSig ? "?" : OpName(S, a);
-            std::string theirs;
-            switch (b.Kind) {
-                case SigTerm::Kind::Op: theirs = b.Text; break;
-                case SigTerm::Kind::Int: theirs = "int"; break;
-                case SigTerm::Kind::Real: theirs = "real"; break;
-                case SigTerm::Kind::Input: theirs = "IN"; break;
-                case SigTerm::Kind::RecVar: theirs = "W"; break;
-                case SigTerm::Kind::Waveform: theirs = "waveform"; break;
-                case SigTerm::Kind::Name: theirs = b.Text; break;
-                default: theirs = "?"; break;
-            }
-            Why = std::format("{} [{} vs {}] at {}: ours is {}, theirs is {}", what, mine, theirs, PathText(), PrintSig(S, a), PrintSigTerm(b));
-        }
+        if (Why.empty()) Why = std::format("{} at {}: ours is {}, theirs is {}", what, PathText(), PrintSig(S, a), PrintSigTerm(b));
         return false;
     }
 
@@ -150,7 +133,7 @@ struct Comparer {
     }
 
     bool Compare(SigId a, const SigTerm &t) {
-        const SigNode &n = S.Get(a);
+        const Node &n = S.Get(a);
         const SigKind k = S.KindOf(a);
 
         switch (t.Kind) {
@@ -207,7 +190,7 @@ struct Comparer {
 } // namespace
 
 std::string PrintSig(const Signals &s, SigId id, int max_depth) {
-    const SigNode &n = s.Get(id);
+    const Node &n = s.Get(id);
     std::string out;
     switch (s.KindOf(id)) {
         case SigKind::Int: return std::to_string(s.IntValue(id));

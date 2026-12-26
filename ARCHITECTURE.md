@@ -10,13 +10,14 @@ Pinned `lib/faust` supplies standard-library data and the test oracle's referenc
 |---|---|---|
 | Text | Source bytes, including comments, formatting, and incomplete input | Consumer buffers |
 | Term | Interned surface-syntax values and per-file occurrence refs | Session or consumer-owned syntax pools |
-| Box | Evaluated, arity-checked diagrams | Session |
-| Signal | Hash-consed signal nodes and analysis data | Compiled artifact |
+| Box | Evaluated, arity-checked diagrams | Graph |
+| Signal | Hash-consed signal nodes and analysis data | Graph |
 | Plan | Instructions, state layout, UI, soundfiles, and foreign-symbol descriptors | Compiled artifact |
 | Instance | Registers, state fields, controls, and execution lifecycle | Caller-owned instance |
 
 Term preserves source forms such as `a+b`, `(a,b) : +`, numeric lexemes, and operator spellings.
 Evaluation desugars Term into Box, then propagation constructs Signal.
+A signal owns its labels and its foreign argument types, so lowering reads signals alone.
 Analysis and lowering produce a Plan shared by both execution paths.
 The native backend compiles Plan instructions to an immutable ARM64 artifact, and the interpreter executes Plan instructions directly.
 Both use the same instance state, lifecycle, controls, and DSP state transfer.
@@ -25,8 +26,7 @@ Both use the same instance state, lifecycle, controls, and DSP state transfer.
 Equivalent terms share an interned id across files, while each source occurrence has its own ref and byte spans.
 Reparsing rebuilds per-file refs and tokens covering every source byte, including whitespace and comments.
 Refs and tokens preserve concrete syntax.
-Semantic hashes exclude source positions.
-Diagnostics and state-field origins recover source ranges through side tables and ref traversal.
+Diagnostics recover source ranges through ref traversal.
 
 ## Editing
 
@@ -101,17 +101,25 @@ Tree-sitter provides an independent acceptance and token-boundary oracle.
 Each edited file is reparsed in full.
 The printer emits single-line expressions and line-separated statements, preserving existing formatting through retained spans.
 
-## Incremental compilation
+## Compiling after an edit
 
-Evaluation memoizes by `(value id, environment id)`.
+A compile is a function of parsed files.
+`Session` keeps each file's text and parse, and parses a file again only when its text changes.
+Everything after parsing belongs to one `Graph`: its evaluator, Box graph, environments, and signals all start empty and are discarded together.
+No result can therefore depend on earlier edits, and there are no dependencies to track.
+
+While it evaluates, a compile records its `Inputs`: the interned root of every file it read, and the path that every import, `library`, and `component` resolved to.
+When `Session::Unchanged(inputs)` holds, compiling again would give the same program, so a consumer keeps the one it has.
+Terms exclude layout and comments, so editing those never compiles.
+Syntax errors are read from the current parses, and other diagnostics name a term, so both stay in place when text moves.
+
+Within one compile, evaluation memoizes by `(value id, environment id)`.
 Interned environments preserve binding order and lexical scope.
-Signal construction shares unchanged nodes, and analyses index results by node id.
-Output-sensitive iteration uses sorted or insertion order for deterministic recompilation.
+Signal construction shares equal nodes, and passes index results by node id.
+Output-sensitive iteration uses sorted or insertion order, including in the hash tables of `Flat.h`, so equal inputs give an identical Plan.
 
-The path-addressed query layer tracks file text, VFS revisions, resolution, terms, and file environments.
-Each entry records its result, dependencies, and changed/verified revisions.
-Dependency verification reuses results until an input changes, and recomputation advances the changed revision only when the result differs.
-Term equality uses the value component so whitespace changes can update refs without invalidating semantic dependents.
+A whole compile has to be fast enough to follow each edit, so passes visit only live nodes and avoid searches that grow with the program.
+`benchmark/Daw.cpp` measures this on generated multitrack projects.
 
 File resolution uses these layers in order:
 
@@ -122,19 +130,24 @@ File resolution uses these layers in order:
 
 The embedded `old/` and `dx7/` libraries also resolve by bare name, as in an installed Faust.
 
-Failed resolution depends on the VFS revision and retries after relevant changes.
-Imported definitions merge into file environments; component and library targets resolve lazily.
-Import cycles remain uncached because their results depend on query entry order.
+Each compile resolves every path again, so a file that appears later is found.
+Disk text is cached until the consumer reports a change with `Touch`.
+Imported definitions merge into file environments; component and library targets are read when evaluation reaches them.
+An import cycle is an error.
 Evaluation cycles are detected independently by in-flight memo keys and a depth bound.
 
 ### Snapshots and lifetimes
 
-A Session and its query engine require external synchronization.
-Session pools and evaluation memos remain append-only for its lifetime.
-Published snapshots own file text, refs, tokens, and diagnostics independently of subsequent queries.
+A Session requires external synchronization.
+Its term pool is append-only for its lifetime, and every graph and snapshot made from it refers to those terms.
+A Graph must not outlive its Session.
+Published snapshots own file text, refs, tokens, and diagnostics independently of subsequent edits.
 Consumers retain syntax pools for terms referenced by their snapshots.
 Structural edits require buffer bytes matching the snapshot.
-Consumers must reject stale source or dependency revisions before applying materialization.
+Materialization evaluates only the selected expression, and refuses when the snapshot's text is no longer current.
+
+Parsing and evaluation recurse to fixed depth limits.
+`CompileThread` provides the 64 MB stack that they need; a secondary thread's default of 512 KB overflows on some of the physical-modeling examples.
 
 ## Compilation
 
@@ -157,9 +170,11 @@ The remaining definitions form one minimal group per strongly connected componen
 A definition outside any cycle becomes a plain expression, unread definitions are removed, and structurally equal groups are one node.
 Members that read each other at the current sample are ordered so each comes after the members it reads.
 
-Type analysis computes integer/real nature and constant, block, or sample variability.
+Type analysis computes integer/real nature, constant, block, or sample variability, and an interval for each signal.
+A node never changes and its types depend only on the nodes it reaches, so each graph has one `Types` table that infers a node once.
+A pass asks for the types reachable from its roots, which costs only the nodes added since the last pass.
 Interval analysis bounds delays and indices, controls buffer sizing and clamping, and reports unbounded delay requirements.
-Recursive bounds are affine functions of time over a 2^31-sample horizon, solved per component by Kleene iteration with widening and narrowing.
+Recursive bounds are affine functions of time over a 2^31-sample horizon, solved per strongly connected component by Kleene iteration with widening and narrowing.
 A descending probe bounds contracting loops, a growing bound has a rate, and an integer bound past int32 becomes the whole int32 range.
 Audio inputs are unbounded, and integer arithmetic wraps in its bounds.
 Promotion inserts casts around simplification to preserve Faust conversion behavior.
@@ -212,14 +227,24 @@ Missing audio uses the reference silent defaults and reports diagnostics.
 
 ### DSP state transfer
 
-State fields match first by content hash and then by shape hash with numeric literals normalized away.
-Shape matches use greedy source-offset proximity with lower-offset tie breaking.
-Unmatched fields use initialized state.
+An edited program continues the sound of the one it replaces by copying its delay lines and scalar state.
+`MatchState` finds the old field for each new one by comparing the two signal graphs, using no source positions.
+
+- A signal that both programs compute identically keeps its state exactly.
+- The rest are paired by walking both graphs from the outputs, so a filter keeps its state when its cutoff or its input changes.
+  Sum and product operands pair by content, then by coefficients or delay lengths, and then in order.
+- A recursive signal that does not resemble its partner is looked up by its feedback: how its definition reads its own past, apart from its input.
+  This finds stages that moved and the contents of a feedback loop that changed.
+- A signal without a counterpart starts from its initial state.
+
 Matched delay buffers copy their common history relative to the write head and zero additional slots.
+Lowering omits table index clamps when a signal's bounds make them unnecessary, so each Plan field records the bounds it relies on.
+A value from a signal that changed is limited to those bounds, and a value that is not finite becomes zero.
 
-Tables, waveforms, soundfile pointers, and controls are excluded from delay-state matching.
+Tables, soundfiles, and controls are not transferred.
+A waveform keeps its read position but not its samples.
 
-Prepare field matches from immutable Plans and source offsets before publication.
+Match fields from immutable Plans and signals before publication.
 Apply the transfer while both instances are idle, or at a callback boundary before executing the replacement.
 Copying allocates nothing and scales with the transferred history size.
 The consumer owns publication, crossfading, and instance retirement.
@@ -242,7 +267,7 @@ It translates user commands into FaustLens edits and applies their source replac
 [AudioGraphEstimation](../AudioGraphEstimation/README.md) owns objectives, fitting, prediction assessment, and topology search policy.
 Both consumers use the same pinned compiler and runtime.
 
-`FindControlOrigins` returns candidate declarations across parsed files and identifies ambiguous matches from equal interned terms.
+`ControlOrigins` returns the expression that declared each control that the program keeps.
 The consumer chooses which matching file to display.
 
 ## Scope and validation
@@ -258,7 +283,7 @@ The oracle covers 101 programs at five levels:
 | .box | Declared metadata, channel counts, and numerical behavior |
 | .nonorm.sig | Unnormalized signal graph structure and literals, up to member order within a group |
 | .type | Supported nature, variability, and interval projections |
-| .fir | Reference parser and UI structure |
+| .fir | UI structure |
 | .ir | Reference impulse protocol and numerical tolerance |
 
 The oracle also covers the 272 programs under `lib/faust/examples`.
@@ -274,7 +299,8 @@ Tests require every corpus program to compile and compare numerical results inde
 Focused probes cover conversion, remainder, shifts, composition, routing, and index clamping.
 
 Source-editing properties check token coverage, print/parse consistency, identity splices, retained correspondence, and bounded full-program reparsing.
-Additional tests compare incremental and fresh compilation, DSP state transfer, and native publication lifetimes.
+Additional tests compare compiles in an edited session with fresh ones, types inferred across passes with types inferred at once, DSP state transfer, and native publication lifetimes.
+The session comparison edits the program, an imported file, a library, and a component, and covers errors, their positions, and metadata.
 FaustEditor tests audio continuity, widget history, and application publication.
 ASan and UBSan builds exercise the same suites with memory and undefined-behavior checks.
 Build and oracle commands are in [README.md](README.md).
@@ -284,12 +310,12 @@ Build and oracle commands are in [README.md](README.md).
 | Directory | Responsibility |
 |---|---|
 | src/syntax | Lexer, parser, terms, refs, diagnostics, printer, and splices |
-| src/files | Overlay VFS and embedded libraries |
+| src/files | Overlay VFS, embedded libraries, and the parsed-file session |
 | src/eval, src/box | Evaluation, lexical environments, and Box graphs |
 | src/signal | Signal graphs, analysis, normalization, Plan, and UI descriptors |
 | src/arm64 | Native code generation and artifact serialization |
 | src/runtime | Native publication, interpreter, shared state, DSP state transfer, foreign symbols, and soundfiles |
-| src/query | Revisions, dependencies, source snapshots, and candidate control origins |
+| src/query | Source snapshots and the expressions that declare controls |
 | test | Unit, property, and reference-conformance checks |
 | lib | Pinned dependency submodules |
 

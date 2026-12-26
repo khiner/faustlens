@@ -81,7 +81,7 @@ ValueId Lifter::Go(BoxId b) {
 }
 
 ValueId Lifter::Build(BoxId b) {
-    const BoxNode n = Boxes.Get(b);
+    const Node n = Boxes.Get(b);
     const BoxKind kind = Boxes.KindOf(b);
     std::vector<ValueId> kids;
     switch (kind) {

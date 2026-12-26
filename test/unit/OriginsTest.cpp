@@ -1,33 +1,39 @@
 #include "query/Origins.h"
+#include "query/Snapshot.h"
+#include "signal/Graph.h"
+
 #include "doctest.h"
-#include "signal/Plan.h"
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 using namespace faustlens;
-TEST_CASE("control origins distinguish repeated declarations from iterated controls") {
-    const struct {
-        const char *Source, *Label;
-        size_t Controls, Spans;
-    } cases[]{
-        {"unused=hslider(\"g\",.5,0,1,.01); process=_*hslider(\"g\",.5,0,1,.01);", "g", 1, 2}, {"process=par(i,8,_*hslider(\"g%i\",.5,0,1,.01));", "g0", 8, 1}
-    };
-    for (const auto &[source, label, controls, spans] : cases) {
-        CAPTURE(source);
-        Session session;
-        session.SetBuffer("/origins.dsp", source);
-        Signals signals;
-        const auto plan{Graph(session, "/origins.dsp", signals).Lower()};
-        REQUIRE(plan);
-        const auto found{std::ranges::find(plan->Labels, label)};
-        REQUIRE(found != plan->Labels.end());
-        const auto origins{FindControlOrigins(session, *plan, uint32_t(found - plan->Labels.begin()))};
-        CHECK(origins.Controls == controls);
-        REQUIRE(origins.Files.size() == 1);
-        CHECK(origins.Files[0].Spans.size() == spans);
-        CHECK(origins.Ambiguous == (spans > 1));
-        const auto snapshot{Publish(session, {"/origins.dsp"})};
-        const auto marks{OriginSpans(*snapshot.File("/origins.dsp"), origins.Terms)};
-        CHECK(marks.size() == spans);
-        CHECK(std::ranges::is_sorted(marks, {}, &Span::Begin));
-        CHECK(FindControlOrigins(session, *plan, UINT32_MAX).Files.empty());
-    }
+
+namespace {
+
+// Return each control with the text of an expression that declares it.
+std::vector<std::string> Declared(const std::string &source) {
+    Session s;
+    s.SetBuffer("/p.dsp", source);
+    const Graph graph(s, "/p.dsp");
+    REQUIRE(graph.Ok);
+    const ParsedFile &f = s.TermsOf("/p.dsp");
+    std::vector<std::string> out;
+    for (const ControlOrigin &o : ControlOrigins(graph))
+        for (const Span &at : Marks(f.Refs, o.Term)) out.push_back(o.Label + " " + f.Text.substr(at.Begin, at.End - at.Begin));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("every control names the expressions that declare it") {
+    using Lines = std::vector<std::string>;
+    CHECK(Declared("process = _ * button(\"b\");") == Lines{"b button(\"b\")"});
+    CHECK(Declared("process = par(i, 2, _ * checkbox(\"c%i\"));") == Lines{"c0 checkbox(\"c%i\")", "c1 checkbox(\"c%i\")"});
+    CHECK(Declared("b = button(\"b\");\nprocess = hgroup(\"x\", b) + hgroup(\"y\", b);") == Lines{"b/x button(\"b\")", "b/y button(\"b\")"});
+    // Equal expressions are one, whether or not the program reaches them.
+    CHECK(Declared("unused = button(\"b\");\nprocess = _ * button(\"b\");") == Lines{"b button(\"b\")", "b button(\"b\")"});
+    // What simplification removes is no control.
+    CHECK(Declared("process = _ * button(\"b\") + 0 * button(\"gone\");") == Lines{"b button(\"b\")"});
 }

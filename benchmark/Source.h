@@ -2,13 +2,8 @@
 
 #include "Bench.h"
 
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
-#include <iostream>
-#include <iterator>
 #include <memory>
-#include <sys/resource.h>
 
 #ifdef BENCH_LLVM
 #define FAUSTFLOAT double
@@ -18,8 +13,8 @@
 #include "faust/gui/Soundfile.h"
 #else
 #include "Instance.h"
-#include "query/Query.h"
 #include "runtime/Native.h"
+#include "signal/Graph.h"
 #endif
 
 namespace corpus {
@@ -111,9 +106,7 @@ inline Compilation Compile(const std::filesystem::path &path, const std::string 
     const char *args[] = {"-double", backend == "llvm-vector" ? "-vec" : "-scal", "-vs", "32", "-I", directory.c_str(), "-I", BENCH_LIBRARY_DIR};
     std::string error;
     const auto start = Clock::now();
-    std::unique_ptr<llvm_dsp_factory, decltype(&deleteDSPFactory)> factory(
-        createDSPFactoryFromString(name, source, 8, args, "", error, -1), deleteDSPFactory
-    );
+    std::unique_ptr<llvm_dsp_factory, decltype(&deleteDSPFactory)> factory(createDSPFactoryFromString(name, source, 8, args, "", error, -1), deleteDSPFactory);
     result.Elapsed = Ms(start);
     if (!factory) throw std::runtime_error(error.empty() ? "LLVM compilation failed" : error);
     result.Code = std::move(factory);
@@ -124,31 +117,23 @@ inline Compilation Compile(const std::filesystem::path &path, const std::string 
     Session session;
     session.AddSearchPath(directory);
     session.SetBuffer(path.string(), source);
-    Signals signals;
-    Graph graph(session, path.string(), signals);
+    const Graph graph(session, path.string());
     if (!graph.Ok) {
-        for (const auto &d : session.Diagnostics()) std::cerr << d.Payload << '\n';
-        for (const auto &d : graph.Prop.Diags) std::cerr << d.Payload << '\n';
+        for (const auto &d : graph.Diagnostics()) std::cerr << d.Payload << '\n';
         throw std::runtime_error("source compilation failed");
     }
-    auto plan = graph.Lower();
-    if (!plan) throw std::runtime_error(plan.error());
-    auto ui = graph.Ui(RootLabel(session.Metadata));
+    auto plan = Require(graph.Lower());
+    auto ui = graph.Ui();
     result.Frontend = Ms(start);
     const auto emitStart = Clock::now();
-    auto program = arm64::Program::Compile(std::move(*plan), std::move(ui));
+    const auto program = Require(arm64::Program::Compile(std::move(plan), std::move(ui)));
     result.Emission = Ms(emitStart);
-    if (!program) throw std::runtime_error(program.error());
     const auto publishStart = Clock::now();
-    auto code = NativeCode::Publish(*program);
+    result.Code = Require(NativeCode::Publish(program));
     result.Publication = Ms(publishStart);
     result.Elapsed = Ms(start);
-    if (!code) throw std::runtime_error(code.error());
-    result.Code = std::move(*code);
 #endif
-    rusage usage{};
-    getrusage(RUSAGE_SELF, &usage);
-    result.PeakRss = usage.ru_maxrss;
+    result.PeakRss = PeakRss();
     return result;
 }
 

@@ -54,6 +54,7 @@ Embedded builds compile only requested targets and their dependencies.
 See [library boundaries](ARCHITECTURE.md#library-boundaries) for interpreter, DSP state transfer, and lens targets.
 
 Use `Session` and `Graph` to lower source to a `Plan`, then `arm64::Program::Compile` to produce an immutable artifact.
+Keep the Session across edits to reuse parses, and construct a new Graph unless `session.Unchanged(graph.Eval.Inputs)`.
 `Program::Encode` and `Program::Decode` save and load its bytes.
 `NativeCode::Publish` resolves host bindings and publishes executable code.
 `Native::Create` creates independent instances sharing the code and layout.
@@ -84,13 +85,13 @@ Select continuous controls by full label path and append the tangent roots befor
 ```cpp
 DifferentiateRequest request;
 request.Controls = {"gain"};
-auto derivative = Differentiate(signals, graph.Outs, request, graph.Prop.Ui);
+auto derivative = Differentiate(graph.Sigs, graph.Outs, request, graph.Prop.Ui);
 if (!derivative.Ok()) throw std::runtime_error(derivative.Error);
 graph.Outs.insert(graph.Outs.end(), derivative.Tangents.begin(), derivative.Tangents.end());
 auto plan = graph.Lower();
 ```
 
-For standard hyperbolic functions such as `ma.tanh`, construct `Graph(session, path, signals, true, MathBindings::Builtin)` before differentiation.
+For standard hyperbolic functions such as `ma.tanh`, construct `Graph(session, path, true, MathBindings::Builtin)` before differentiation.
 This resolves `acosh`, `asinh`, `atanh`, `cosh`, `sinh`, and `tanh` with real unary signatures to existing math intrinsics.
 Compiled plans retain the required bindings, and both executors reject missing or replaced implementations.
 The default `MathBindings::LateBound` preserves registry-supplied implementations; other foreign functions remain late-bound in either mode.

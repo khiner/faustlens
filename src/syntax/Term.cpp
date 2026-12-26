@@ -114,12 +114,12 @@ ValueId Terms::Make(Kind kind, uint8_t form, uint16_t variants, uint32_t payload
     // Hash child content to identify the full subtree.
     for (const ValueId c : children) h = Mix(h, Hashes[c]);
 
-    auto &bucket = Buckets[h];
-    for (const ValueId id : bucket) {
+    const ValueId known = Index.Find(h, [&](ValueId id) {
         const TermValue &v = Values[id];
-        if (v.Kind != uint8_t(kind) || v.Form != form || v.Variants != variants || v.Payload != payload || v.ChildCount != children.size()) continue;
-        if (std::equal(children.begin(), children.end(), ChildPool.begin() + v.Children)) return id;
-    }
+        return v.Kind == uint8_t(kind) && v.Form == form && v.Variants == variants && v.Payload == payload && v.ChildCount == children.size() &&
+            std::equal(children.begin(), children.end(), ChildPool.begin() + v.Children);
+    });
+    if (known != HashIndex::None) return known;
 
     const auto offset = uint32_t(ChildPool.size());
     ChildPool.insert(ChildPool.end(), children.begin(), children.end());
@@ -127,7 +127,7 @@ ValueId Terms::Make(Kind kind, uint8_t form, uint16_t variants, uint32_t payload
     const auto id = ValueId(Values.size());
     Values.push_back({uint8_t(kind), form, variants, payload, offset, uint32_t(children.size())});
     Hashes.push_back(h);
-    bucket.push_back(id);
+    Index.Insert(h, id);
     return id;
 }
 

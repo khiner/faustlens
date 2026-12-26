@@ -6,8 +6,15 @@
 #include <cfenv>
 #include <chrono>
 #include <cmath>
+#include <expected>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <sys/resource.h>
 #include <vector>
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -22,10 +29,42 @@ inline void PrepareThread() {
 #endif
 }
 
-inline double Ms(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+inline double Ms(Clock::time_point start, Clock::time_point end = Clock::now()) { return std::chrono::duration<double, std::milli>(end - start).count(); }
 inline double Quantile(std::vector<double> values, double q) {
     std::ranges::sort(values);
     return values[std::min(values.size() - 1, size_t(std::ceil(q * double(values.size()))) - 1)];
+}
+
+inline long PeakRss() {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    return usage.ru_maxrss;
+}
+
+template<class T> T Require(std::expected<T, std::string> result) {
+    if (!result) throw std::runtime_error(result.error());
+    return *std::move(result);
+}
+
+inline std::string ReadSource(const std::filesystem::path &path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("cannot read " + path.string());
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+// Print a JSON array, writing each value with write.
+template<class Range, class Write> void Array(const Range &values, Write write) {
+    std::cout << '[';
+    bool first = true;
+    for (const auto &value : values) {
+        if (!first) std::cout << ',';
+        first = false;
+        write(value);
+    }
+    std::cout << ']';
+}
+inline void Array(const std::vector<double> &values) {
+    Array(values, [](double value) { std::cout << value; });
 }
 
 struct ReferenceOwner {

@@ -1,9 +1,9 @@
 #include "property/Corpus.h"
 
+#include "CompileThread.h"
 #include "files/Vfs.h"
 
 #include <algorithm>
-#include <pthread.h>
 #include <set>
 
 namespace faustlens::test {
@@ -82,19 +82,9 @@ std::vector<CorpusFile> WholeCorpus() {
 
 bool IsPinnedRejection(const std::string &relative) { return PinnedRejections().contains(relative); }
 
-// Use 64 MB stacks because 2048 recursive frames can exceed 8 MB under AddressSanitizer.
 void RunPool(unsigned threads, const std::function<void()> &worker) {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64u << 20);
-    std::vector<pthread_t> pool(threads);
-    const auto trampoline = [](void *arg) -> void * {
-        (*static_cast<const std::function<void()> *>(arg))();
-        return nullptr;
-    };
-    for (pthread_t &t : pool) pthread_create(&t, &attr, trampoline, const_cast<std::function<void()> *>(&worker));
-    for (pthread_t t : pool) pthread_join(t, nullptr);
-    pthread_attr_destroy(&attr);
+    std::vector<CompileThread> pool;
+    for (unsigned i = 0; i < threads; ++i) pool.emplace_back(worker);
 }
 
 bool IsGeneratedOutlier(const std::string &relative) { return relative == "tests/codegen-tests/bug-wall.dsp"; }

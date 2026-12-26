@@ -1,5 +1,5 @@
 #include "arm64/Program.h"
-#include "query/Query.h"
+#include "signal/Graph.h"
 
 #include <filesystem>
 #include <fstream>
@@ -29,19 +29,14 @@ int main(int argc, char **argv) {
         input = std::filesystem::weakly_canonical(input);
         if (input == std::filesystem::weakly_canonical(output) || (std::filesystem::exists(output) && std::filesystem::equivalent(input, output)))
             throw std::runtime_error("Input and output paths must differ");
-        Signals signals;
-        Graph graph(session, input.string(), signals);
+        const Graph graph(session, input.string());
         bool errors = !graph.Ok;
-        const auto report = [&errors](const std::vector<Diagnostic> &diags) {
-            for (const auto &d : diags) {
-                std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
-                errors = errors || d.Severity == Severity::Error;
-            }
-        };
-        report(session.Diagnostics());
-        report(graph.Prop.Diags);
+        for (const auto &d : graph.Diagnostics()) {
+            std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';
+            errors = errors || d.Severity == Severity::Error;
+        }
         if (errors) return 1;
-        auto program = graph.Lower().and_then([&](Plan plan) { return arm64::Program::Compile(std::move(plan), graph.Ui(RootLabel(session.Metadata))); });
+        auto program = graph.Lower().and_then([&](Plan plan) { return arm64::Program::Compile(std::move(plan), graph.Ui()); });
         if (!program) throw std::runtime_error(program.error());
         const auto bytes = (*program)->Encode();
         std::ofstream stream(output, std::ios::binary | std::ios::trunc);

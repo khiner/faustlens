@@ -1,18 +1,18 @@
 // Evaluate Term to Box with memo keys (value id, environment id).
+// Pools and memos start empty for every compile, so a result depends only on the files it reads.
 #pragma once
 
 #include "box/Box.h"
 #include "eval/Env.h"
 #include "eval/Fold.h"
+#include "files/Session.h"
 #include "signal/Propagate.h"
-#include "syntax/Diagnostic.h"
-#include "syntax/Term.h"
 
 #include <cstdint>
-#include <functional>
+#include <map>
+#include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,43 +27,48 @@ struct MetaSet {
     void Add(std::string key, std::string value);
 };
 
-// File definitions merged with imported definitions.
-struct FileLayer {
-    EnvId Env = NilEnv;
-    std::vector<Binding> Bindings;
-    // Store declaration metadata on the interned layer for reuse after memo hits.
-    MetaSet Meta;
-};
-
 struct Evaluator {
+    Session &Session;
     Terms &Terms;
-    Boxes &Boxes;
-    Envs &Envs;
+    std::string Root;
+    Boxes Boxes;
+    Envs Envs;
+    Inputs Inputs;
+    // Excludes syntax errors, which belong to the parses.
     std::vector<Diagnostic> Diags;
-    MetaSet Meta;
+    // Declarations of the files and definitions reached so far.
+    MetaSet Metadata;
 
-    Evaluator(faustlens::Terms &, faustlens::Boxes &, faustlens::Envs &);
+    // AddNormalForm enables sum normalization in constant simplification, which the reference's FAUST_SIG_NO_NORM turns off.
+    Evaluator(faustlens::Session &, std::string root, bool add_normal_form = true);
+    Evaluator(const Evaluator &) = delete;
+    Evaluator &operator=(const Evaluator &) = delete;
+
+    // Return the root file's normalized process or an Error box.
+    BoxId Process();
+    // Return syntax errors at their current positions, then evaluation errors.
+    std::vector<Diagnostic> Diagnostics() const;
 
     BoxId Eval(ValueId, EnvId);
     // Normalize closures and pattern matchers to symbolic circuits.
     BoxId ToSymbolic(BoxId);
     // Lexical body context for symbolic lambda normalization.
     EnvId SymbolicEnvironment(ValueId lambda, EnvId);
-    BoxId EvalEntry(EnvId, StrId name);
 
-    FileLayer BuildLayer(std::span<const ValueId> stmts, EnvId parent, StrId file, std::string_view file_key, bool is_root, std::span<const Binding> imported);
+    // Merge a file's definitions with those it imports, or return nullopt while its own imports are being read.
+    std::optional<EnvId> Layer(const std::string &path);
+    EnvId BuildLayer(std::span<const ValueId> stmts, EnvId parent, StrId file, std::string_view file_key, std::span<const Binding> imported);
+    // Return the layer inside an `environment` expression.
+    EnvId EnvironmentLayer(ValueId environment, EnvId);
+    // Report definitions excluded from double precision.
+    bool Admitted(ValueId stmt);
+    std::optional<std::string> Resolve(const std::string &importer, const std::string &spec);
 
-    // Resolve (importer, spec) lazily to a file environment.
-    using Resolver = std::function<EnvId(std::string_view importer, std::string_view spec)>;
-
-    // Call after any file environment changes.
-    void ClearMemo();
-
-    std::unordered_map<uint64_t, BoxId> Memo;
-    std::unordered_map<uint64_t, EnvId> SymbolicEnvs;
-    std::unordered_map<uint64_t, BoxId> PmMemo; // on (rules, env)
-    std::unordered_map<BoxId, BoxId> Symbolic;
-    Resolver Resolve;
+    std::map<std::string, std::optional<EnvId>> Layers;
+    FlatMap<uint64_t, BoxId> Memo;
+    FlatMap<uint64_t, EnvId> SymbolicEnvs;
+    FlatMap<uint64_t, BoxId> PmMemo; // on (rules, env)
+    FlatMap<BoxId, BoxId> Symbolic;
     std::vector<std::vector<std::pair<std::string, std::string>>> MetaGroups;
     uint32_t Depth = 0;
     ValueId SubjectNow = NoTerm; // source term for nested diagnostics
@@ -97,7 +102,8 @@ struct Evaluator {
 
     BoxId SimplifyPattern(BoxId);
     BoxId Iterate(IterKind, StrId var, int32_t n, ValueId body, EnvId, ValueId subject, bool pattern);
-    EnvId Target(EnvId env, std::string_view spec) const;
+    // Return the environment of the file that spec names from env, or NilEnv.
+    EnvId Target(EnvId env, const std::string &spec);
     BoxId Modulate(ValueId modulator, ValueId body, EnvId, ValueId subject);
     BoxId Implant(BoxId box, std::span<const std::string> path, BoxId slot, int32_t ins, BoxId circuit, bool &matched);
 
@@ -108,11 +114,10 @@ struct Evaluator {
     // Return the outputs of a box when propagation alone makes every one a number.
     std::optional<std::vector<Num>> Literals(BoxId);
     std::vector<SigId> ConstantSignals(BoxId, ValueId subject, bool &divides_by_zero);
-    // Sum normalization in constant simplification, which the reference's FAUST_SIG_NO_NORM turns off.
-    bool AddNormalForm = true;
+    bool AddNormalForm;
     Signals ConstSigs;
     Propagator ConstProp{Boxes, Terms, ConstSigs};
-    std::unordered_map<BoxId, BoxId> NumericMemo;
+    FlatMap<BoxId, BoxId> NumericMemo;
 
     std::optional<Num> EvalNumber(ValueId, EnvId, ValueId subject);
     int32_t Eval2Int(ValueId, EnvId, ValueId subject, bool &ok);

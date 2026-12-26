@@ -1,6 +1,5 @@
 #include "signal/Plan.h"
 
-#include "query/Query.h"
 #include "signal/Simplify.h"
 #include "signal/Type.h"
 #include "signal/Ui.h"
@@ -11,9 +10,9 @@
 #include <format>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 
 namespace faustlens {
 
@@ -96,16 +95,16 @@ struct Scope {
     std::vector<Instr> *Target[3] = {nullptr, nullptr, nullptr};
     uint32_t Loop = NoLoop;
 
-    std::unordered_map<SigId, Reg> Val;
-    std::unordered_map<SigId, uint32_t> Line, Perm, Table, Widget;
-    std::unordered_map<SigId, uint8_t> Rec;
+    FlatMap<SigId, Reg> Val;
+    FlatMap<SigId, uint32_t> Line, Perm, Table, Widget;
+    FlatMap<SigId, uint8_t> Rec;
     // Nodes being emitted, groups being emitted, and producers to emit once no group is in flight.
-    std::unordered_set<SigId> Active;
+    FlatMap<SigId, bool> Active;
     uint32_t InFlight = 0;
     std::vector<SigId> Deferred;
     bool Flushing = false;
-    std::unordered_map<int32_t, Reg> Ints;
-    std::unordered_map<uint32_t, Reg> GuardReg;
+    FlatMap<int32_t, Reg> Ints;
+    FlatMap<uint32_t, Reg> GuardReg;
     std::vector<int32_t> Maxd;
     uint32_t Iota = NoField;
     Reg IotaReg = NoReg;
@@ -130,57 +129,64 @@ struct Slot {
 
 struct Lowering {
     const Signals &Sigs;
-    const Boxes &Boxes;
-    const std::vector<SigId> &Roots;
-    Plan &Plan;
-    std::string Why;
+    std::span<const SigId> Roots;
+    const std::vector<Nature> &Nat;
+    const std::vector<Variability> &Var;
+    const std::vector<Interval> &Iv;
+    Plan Plan;
 
-    std::vector<Nature> Nat;
-    std::vector<Band> BandOf;
-    std::vector<Interval> Iv;
     Conditions Conds;
-    std::unordered_map<SigId, uint32_t> CondAt;
-    std::map<std::pair<SigId, uint32_t>, SigId> ProjAt;
-    std::unordered_map<SigId, uint8_t> Reached;
+    static constexpr uint32_t Unreached = 0xFFFFFFFFu;
+    std::vector<uint32_t> CondAt = std::vector<uint32_t>(Sigs.Size(), Unreached);
+    IdSet Reached{Sigs.Size()};
+    // Projections by group and member.
+    FlatMap<uint64_t, SigId> ProjAt;
+    static uint64_t MemberKey(SigId rec, uint32_t i) { return (uint64_t(rec) << 32) | i; }
     Scope *Sc = nullptr;
-    bool Failed = false;
 
-    std::expected<void, std::string> Run();
+    void Run();
 
-    bool Fail(std::string_view what, SigId id);
+    [[noreturn]] void Fail(std::string_view what, SigId id) const {
+        throw std::runtime_error(std::format("{}: {} #{}", what, SigKindName(Sigs.KindOf(id)), id));
+    }
 
     void Reach(SigId);
     void Annotate(SigId, uint32_t nc);
-    uint32_t CondOf(SigId id) const {
-        const auto it = CondAt.find(id);
-        return it == CondAt.end() ? 0 : it->second;
-    }
-    uint32_t GuardOf(SigId id) const { return BandOf[id] == Band::Sample ? CondOf(id) : 0; }
+    uint32_t CondOf(SigId id) const { return CondAt[id] == Unreached ? 0 : CondAt[id]; }
+    Band BandOf(SigId id) const { return Var[id] == Variability::Konst ? Band::Init : Var[id] == Variability::Block ? Band::Control : Band::Sample; }
+    uint32_t GuardOf(SigId id) const { return BandOf(id) == Band::Sample ? CondOf(id) : 0; }
 
     Reg NewReg() { return Plan.Regs++; }
-    uint32_t PushArgs(std::span<const Reg>);
-    void Push(Band, Instr) const;
-    void Push(Band b, Op op, Reg dst, uint32_t imm, std::initializer_list<Reg> args) {
+    void Push(Band b, Instr i, std::span<const Reg> args) {
+        i.Args = uint32_t(Plan.Operands.size());
+        i.ArgCount = uint32_t(args.size());
+        Plan.Operands.insert(Plan.Operands.end(), args.begin(), args.end());
+        Sc->Target[size_t(b)]->push_back(i);
+    }
+    void Push(Band b, Op op, Reg dst, uint32_t imm, std::initializer_list<Reg> args = {}, uint8_t form = 0) {
         Instr i;
         i.Op = uint8_t(op);
+        i.Form = form;
         i.Dst = dst;
         i.Imm = imm;
         i.Nature = op == Op::LoadField ? Plan.Fields[imm].Nature : Nature::Int;
-        i.Args = PushArgs(std::span<const Reg>(args.begin(), args.size()));
-        i.ArgCount = uint32_t(args.size());
-        Push(b, i);
+        Push(b, i, std::span(args.begin(), args.size()));
     }
-    Reg Load(Band b, uint32_t field, std::initializer_list<Reg> at) {
+    Reg Load(Band b, uint32_t field, std::initializer_list<Reg> at = {}) {
         const Reg r = NewReg();
         Push(b, Op::LoadField, r, field, at);
         return r;
     }
-    Reg Bin(BinOpCode, Reg, Reg);
+    Reg Bin(BinOpCode op, Reg a, Reg b) {
+        const Reg r = NewReg();
+        Push(Band::Sample, Op::BinOp, r, 0, {a, b}, uint8_t(op));
+        return r;
+    }
 
     uint32_t AddField(FieldKind, SigId, Nature, uint32_t extent);
     uint32_t WidgetField(SigId, uint32_t label);
     uint32_t SoundfileDescOf(SigId);
-    uint32_t ForeignDescOf(ForeignKind, uint32_t name, uint8_t ftype, std::span<const SigId> args, std::span<const uint8_t> types = {});
+    uint32_t ForeignDescOf(ForeignKind, uint32_t name, uint8_t ftype, std::span<const SigId> args, std::string_view types = {});
     uint32_t LineOf(SigId);
     uint32_t IotaField();
 
@@ -191,58 +197,21 @@ struct Lowering {
     Reg ReadIndex(uint32_t field, Reg delay, bool zero);
 
     Reg GuardReg(uint32_t cond);
-    void SetGuard(uint32_t cond, Reg g);
-
-    bool Already(SigId id, Reg &out) const {
-        const auto it = Sc->Val.find(id);
-        if (it == Sc->Val.end()) return false;
-        out = it->second;
-        return true;
-    }
+    void SetGuard(uint32_t cond);
 
     Slot Open(SigId);
     Reg Close(SigId, const Slot &, Reg dst);
-    Reg LoadValue(SigId, Band, uint32_t field, std::initializer_list<Reg> at);
+    Reg LoadValue(SigId, uint32_t field, std::initializer_list<Reg> at = {});
 
     Reg Emit(SigId);
     Reg EmitNode(SigId);
-    bool EmitRec(SigId rec);
-    bool EmitMembers(SigId rec);
+    void EmitRec(SigId rec);
+    void EmitMembers(SigId rec);
     bool ReadsInFlight(SigId) const;
     void EmitDeferred();
     uint32_t EmitTable(SigId wrtbl);
     void EmitEpilogue();
 };
-
-bool Lowering::Fail(std::string_view what, SigId id) {
-    if (!Failed) {
-        Failed = true;
-        Why = std::format("{}: {} #{}", what, SigKindName(Sigs.KindOf(id)), id);
-    }
-    return false;
-}
-
-uint32_t Lowering::PushArgs(std::span<const Reg> args) {
-    const uint32_t at = uint32_t(Plan.Operands.size());
-    Plan.Operands.insert(Plan.Operands.end(), args.begin(), args.end());
-    return at;
-}
-
-void Lowering::Push(Band b, Instr i) const { Sc->Target[size_t(b)]->push_back(i); }
-
-Reg Lowering::Bin(BinOpCode op, Reg a, Reg b) {
-    const Reg r = NewReg();
-    Instr i;
-    i.Op = uint8_t(Op::BinOp);
-    i.Form = uint8_t(op);
-    i.Nature = Nature::Int;
-    i.Dst = r;
-    const Reg args[] = {a, b};
-    i.Args = PushArgs(args);
-    i.ArgCount = 2;
-    Push(Band::Sample, i);
-    return r;
-}
 
 uint32_t Lowering::AddField(FieldKind k, SigId sig, Nature n, uint32_t extent) {
     Field f;
@@ -251,24 +220,23 @@ uint32_t Lowering::AddField(FieldKind k, SigId sig, Nature n, uint32_t extent) {
     f.Nature = n;
     f.Extent = extent;
     f.Loop = Sc->Loop;
-    if (sig != NoSig) {
-        f.Hash = Sigs.ContentHash(sig);
-        f.Shape = Sigs.ShapeHash(sig);
-        f.Origin = Sigs.OriginOf(sig);
+    if (sig != NoSig && !Iv[sig].IsEmpty()) {
+        f.Lo = Iv[sig].Lo;
+        f.Hi = Iv[sig].Hi;
     }
     Plan.Fields.push_back(f);
     return uint32_t(Plan.Fields.size() - 1);
 }
 
 uint32_t Lowering::WidgetField(SigId id, uint32_t label) {
-    if (const auto it = Sc->Widget.find(id); it != Sc->Widget.end()) return it->second;
+    if (const uint32_t *known = Sc->Widget.Find(id)) return *known;
     const uint32_t f = AddField(FieldKind::Widget, id, Nat[id], 1);
     Plan.Fields[f].Label = label;
     return Sc->Widget[id] = f;
 }
 
 uint32_t Lowering::SoundfileDescOf(SigId id) {
-    const SigNode n = Sigs.Get(id);
+    const Node n = Sigs.Get(id);
     SoundfileDesc d;
     d.Label = n.Payload;
     d.Channels = n.Aux;
@@ -318,25 +286,23 @@ uint32_t Lowering::SoundfileDescOf(SigId id) {
     return uint32_t(Plan.Soundfiles.size() - 1);
 }
 
-uint32_t Lowering::ForeignDescOf(ForeignKind kind, uint32_t name, uint8_t ftype, std::span<const SigId> args, std::span<const uint8_t> types) {
+uint32_t Lowering::ForeignDescOf(ForeignKind kind, uint32_t name, uint8_t ftype, std::span<const SigId> args, std::string_view types) {
     ForeignDesc d;
     d.Kind = kind;
     d.Name = Sigs.Str(name);
     d.Result = FType(ftype) == FType::Int ? Nature::Int : Nature::Real;
     for (size_t k = 0; k < args.size(); ++k) d.Args.push_back(types[k] == 2 ? Nat[args[k]] : FType(types[k]) == FType::Int ? Nature::Int : Nature::Real);
-    for (size_t i = 0; i < Plan.Foreign.size(); ++i) {
-        const ForeignDesc &e = Plan.Foreign[i];
-        if (e.Kind == d.Kind && e.Name == d.Name && e.Result == d.Result && e.Args == d.Args) return uint32_t(i);
-    }
-    Plan.Foreign.push_back(std::move(d));
-    return uint32_t(Plan.Foreign.size() - 1);
+    const auto at = std::ranges::find(Plan.Foreign, d);
+    const uint32_t i = uint32_t(at - Plan.Foreign.begin());
+    if (at == Plan.Foreign.end()) Plan.Foreign.push_back(std::move(d));
+    return i;
 }
 
 uint32_t Lowering::LineOf(SigId id) {
-    if (const auto it = Sc->Line.find(id); it != Sc->Line.end()) return it->second;
-    const DelayLine l = LineFor(Sigs, id, Sc->Maxd[id], Nat[id]);
+    if (const uint32_t *known = Sc->Line.Find(id)) return *known;
+    const DelayLine l = LineFor(Sigs, id, Sc->Maxd[id]);
     if (l.Extent == 0) return Sc->Line[id] = NoField;
-    const uint32_t f = AddField(FieldKind::Delay, id, l.Nature, l.Extent);
+    const uint32_t f = AddField(FieldKind::Delay, id, Nat[id], l.Extent);
     Plan.Fields[f].Ring = l.Ring;
     Plan.Fields[f].MaxDelay = l.MaxDelay;
     if (l.Ring) IotaField();
@@ -353,18 +319,18 @@ uint32_t Lowering::IotaField() {
 }
 
 Reg Lowering::IntReg(int32_t v) {
-    if (const auto it = Sc->Ints.find(v); it != Sc->Ints.end()) return it->second;
-    SetGuard(0, NoReg);
+    if (const Reg *known = Sc->Ints.Find(v)) return *known;
+    SetGuard(0);
     const Reg r = NewReg();
-    Push(Band::Sample, Op::ConstInt, r, BitsOf(v), {});
+    Push(Band::Sample, Op::ConstInt, r, BitsOf(v));
     return Sc->Ints[v] = r;
 }
 
 Reg Lowering::IotaReg() {
     if (Sc->IotaReg != NoReg) return Sc->IotaReg;
     const uint32_t f = IotaField();
-    SetGuard(0, NoReg);
-    return Sc->IotaReg = Load(Band::Sample, f, {});
+    SetGuard(0);
+    return Sc->IotaReg = Load(Band::Sample, f);
 }
 
 Reg Lowering::WriteIndex(uint32_t field) {
@@ -382,13 +348,12 @@ Reg Lowering::ReadIndex(uint32_t field, Reg delay, bool zero) {
 }
 
 void Lowering::Reach(SigId t) {
-    if (Reached[t]) return;
-    Reached[t] = 1;
+    if (!Reached.Insert(t)) return;
     if (Sigs.KindOf(t) == SigKind::Proj) {
         const SigId rec = Sigs.Child(t, 0);
         const uint32_t i = Sigs.Get(t).Payload;
         if (i >= Sigs.Get(rec).ChildCount) return;
-        ProjAt[{rec, i}] = t;
+        ProjAt[MemberKey(rec, i)] = t;
         Reach(Sigs.Child(rec, i));
         return;
     }
@@ -396,13 +361,11 @@ void Lowering::Reach(SigId t) {
 }
 
 void Lowering::Annotate(SigId t, uint32_t nc) {
-    if (const auto it = CondAt.find(t); it != CondAt.end()) {
-        const uint32_t xc = Conds.Or(it->second, nc);
-        if (xc == it->second) return;
-        nc = it->second = xc;
-    } else {
-        CondAt[t] = nc;
+    if (CondAt[t] != Unreached) {
+        nc = Conds.Or(CondAt[t], nc);
+        if (nc == CondAt[t]) return;
     }
+    CondAt[t] = nc;
     // Conjoin a Control condition onto its value operand only.
     if (Sigs.KindOf(t) == SigKind::Control) {
         const SigId x = Sigs.Child(t, 0), y = Sigs.Child(t, 1);
@@ -415,15 +378,14 @@ void Lowering::Annotate(SigId t, uint32_t nc) {
 }
 
 Reg Lowering::GuardReg(uint32_t cond) {
-    if (const auto it = Sc->GuardReg.find(cond); it != Sc->GuardReg.end()) return it->second;
+    if (const Reg *known = Sc->GuardReg.Find(cond)) return *known;
     // Emit condition atoms under their guards and combining instructions outside guards.
     std::vector<std::vector<Reg>> atoms;
     for (const Clause &c : Conds.At(cond)) {
         atoms.emplace_back();
         for (const SigId a : c) atoms.back().push_back(Emit(a));
     }
-    if (Failed) return NoReg;
-    SetGuard(0, NoReg);
+    SetGuard(0);
     const auto fold = [&](BinOpCode op, std::span<const Reg> in) {
         Reg acc = in[0];
         for (size_t i = 1; i < in.size(); ++i) acc = Bin(op, acc, in[i]);
@@ -435,9 +397,11 @@ Reg Lowering::GuardReg(uint32_t cond) {
     return Sc->GuardReg[cond] = fold(BinOpCode::OR, clauses);
 }
 
-void Lowering::SetGuard(uint32_t cond, Reg g) {
+void Lowering::SetGuard(uint32_t cond) {
+    // The condition itself is computed outside of any guard.
+    const Reg g = cond ? GuardReg(cond) : NoReg;
     if (Sc->Guard == cond) return;
-    if (Sc->Guard != 0) Push(Band::Sample, Op::GuardEnd, NoReg, 0, {});
+    if (Sc->Guard != 0) Push(Band::Sample, Op::GuardEnd, NoReg, 0);
     Sc->Guard = cond;
     if (cond != 0) Push(Band::Sample, Op::GuardBegin, NoReg, 0, {g});
 }
@@ -448,8 +412,7 @@ Slot Lowering::Open(SigId id) {
     sl.Field = LineOf(id);
     if (sl.Field != NoField) sl.At = WriteIndex(sl.Field);
     sl.Cond = GuardOf(id);
-    const Reg g = sl.Cond ? GuardReg(sl.Cond) : NoReg;
-    if (!Failed) SetGuard(sl.Cond, g);
+    SetGuard(sl.Cond);
     return sl;
 }
 
@@ -460,27 +423,26 @@ Reg Lowering::Close(SigId id, const Slot &sl, Reg dst) {
 
     // Load guarded values from state to preserve output across inactive frames.
     if (sl.Field != NoField) {
-        SetGuard(0, NoReg);
+        SetGuard(0);
         return Load(Band::Sample, sl.Field, {sl.At});
     }
     const uint32_t perm = Sc->Perm.contains(id) ? Sc->Perm[id] : (Sc->Perm[id] = AddField(FieldKind::Perm, id, Nat[id], 1));
     Push(Band::Sample, Op::StoreField, NoReg, perm, {dst});
-    SetGuard(0, NoReg);
-    return Load(Band::Sample, perm, {});
+    SetGuard(0);
+    return Load(Band::Sample, perm);
 }
 
-Reg Lowering::LoadValue(SigId id, Band b, uint32_t field, std::initializer_list<Reg> at) {
-    Reg done;
-    if (Already(id, done)) return done;
+Reg Lowering::LoadValue(SigId id, uint32_t field, std::initializer_list<Reg> at) {
+    if (const Reg *known = Sc->Val.Find(id)) return *known;
     const Slot sl = Open(id);
-    return Sc->Val[id] = Close(id, sl, Load(b, field, at));
+    return Sc->Val[id] = Close(id, sl, Load(BandOf(id), field, at));
 }
 
 uint32_t Lowering::EmitTable(SigId id) {
-    if (const auto it = Sc->Table.find(id); it != Sc->Table.end()) return it->second;
+    if (const uint32_t *known = Sc->Table.Find(id)) return *known;
     const SigId size_sig = Sigs.Child(id, 0), gen = Sigs.Child(id, 1);
-    if (!Sigs.IsInt(size_sig) || Sigs.IntValue(size_sig) <= 0) return Fail("a table size that is not a folded positive constant", id), NoField;
-    if (Sigs.KindOf(gen) != SigKind::Gen) return Fail("a table whose contents are not a generator", id), NoField;
+    if (!Sigs.IsInt(size_sig) || Sigs.IntValue(size_sig) <= 0) Fail("a table size that is not a folded positive constant", id);
+    if (Sigs.KindOf(gen) != SigKind::Gen) Fail("a table whose contents are not a generator", id);
     const uint32_t size = uint32_t(Sigs.IntValue(size_sig));
 
     const uint32_t f = AddField(FieldKind::Table, id, Nat[id], size);
@@ -488,7 +450,7 @@ uint32_t Lowering::EmitTable(SigId id) {
 
     const uint32_t loop = uint32_t(Sc->Target[0]->size());
     const Reg i = NewReg();
-    Push(Band::Init, Op::LoopBegin, i, size, {});
+    Push(Band::Init, Op::LoopBegin, i, size);
 
     Scope inner;
     // Emit every generator band into the initialization loop.
@@ -496,48 +458,46 @@ uint32_t Lowering::EmitTable(SigId id) {
     inner.Loop = loop;
     const std::array gen_roots{Sigs.Child(gen, 0)};
     const auto maxd = MaxDelays(Sigs, Iv, gen_roots);
-    if (!maxd) return Fail("a generator whose delay index is not bounded", id), NoField;
+    if (!maxd) Fail("a generator whose delay index is not bounded", id);
     inner.Maxd = *maxd;
 
     Scope *outer = Sc;
     Sc = &inner;
     const Reg v = Emit(gen_roots[0]);
     EmitDeferred();
-    if (!Failed) {
-        Push(Band::Init, Op::StoreField, NoReg, f, {i, v});
-        EmitEpilogue();
-    }
+    Push(Band::Init, Op::StoreField, NoReg, f, {i, v});
+    EmitEpilogue();
     Sc = outer;
-    Push(Band::Init, Op::LoopEnd, NoReg, 0, {});
+    Push(Band::Init, Op::LoopEnd, NoReg, 0);
     return f;
 }
 
-bool Lowering::EmitRec(SigId rec) {
-    if (Sc->Rec[rec] != 0) return true;
+void Lowering::EmitRec(SigId rec) {
+    if (Sc->Rec[rec] != 0) return;
     Sc->Rec[rec] = 1;
     ++Sc->InFlight;
-    const bool ok = EmitMembers(rec);
+    EmitMembers(rec);
     --Sc->InFlight;
-    if (ok) EmitDeferred();
-    return ok && !Failed;
+    EmitDeferred();
 }
 
 // Return whether x reads, at the current sample, a projection of a group that is still being emitted.
 // Such a value is not available yet, while the history of x is.
 bool Lowering::ReadsInFlight(SigId x) const {
     if (Sc->InFlight == 0) return false;
-    std::unordered_set<SigId> seen;
+    FlatSet<SigId> seen;
     std::vector<SigId> stack{x};
     while (!stack.empty()) {
         const SigId t = stack.back();
         stack.pop_back();
-        if (!seen.insert(t).second || Sc->Val.contains(t)) continue;
+        if (!seen.Insert(t) || Sc->Val.contains(t)) continue;
         const auto kids = Sigs.Children(t);
         switch (Sigs.KindOf(t)) {
             case SigKind::Proj: {
-                const auto state = Sc->Rec.find(kids[0]);
-                if (state != Sc->Rec.end() && state->second == 1) return true;
-                if (state == Sc->Rec.end() || state->second == 0) stack.insert(stack.end(), Sigs.Children(kids[0]).begin(), Sigs.Children(kids[0]).end());
+                const uint8_t *known = Sc->Rec.Find(kids[0]);
+                const uint8_t state = known ? *known : 0;
+                if (state == 1) return true;
+                if (state == 0) stack.insert(stack.end(), Sigs.Children(kids[0]).begin(), Sigs.Children(kids[0]).end());
                 break;
             }
             // A history read does not depend on the current value of its producer.
@@ -558,103 +518,60 @@ void Lowering::EmitDeferred() {
     if (Sc->InFlight != 0 || Sc->Flushing) return;
     Sc->Flushing = true;
     // Use indices because emission can defer further producers.
-    for (size_t i = 0; i < Sc->Deferred.size() && !Failed; ++i) Emit(SigId(Sc->Deferred[i]));
+    for (size_t i = 0; i < Sc->Deferred.size(); ++i) Emit(SigId(Sc->Deferred[i]));
     Sc->Deferred.clear();
     Sc->Flushing = false;
 }
 
-bool Lowering::EmitMembers(SigId rec) {
+void Lowering::EmitMembers(SigId rec) {
     const uint32_t n = Sigs.Get(rec).ChildCount;
-    std::vector<SigId> projs(n, NoSig);
-    for (uint32_t i = 0; i < n; ++i) {
-        const auto it = ProjAt.find({rec, i});
-        if (it != ProjAt.end()) projs[i] = it->second;
-    }
-    // Delay lines terminate traversal through recursive projections.
+    std::vector<std::pair<SigId, SigId>> members; // projections with their definitions
     for (uint32_t i = 0; i < n; ++i)
-        if (projs[i] != NoSig) LineOf(projs[i]);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (projs[i] == NoSig) continue;
-        const SigId p = projs[i];
-        const Reg r = Emit(Sigs.Child(rec, i));
-        if (Failed) return false;
-        if (Sc->Line[p] == NoField) {
-            Sc->Val[p] = r;
-            continue;
-        }
-        const Slot sl = Open(p);
-        if (Failed) return false;
-        Sc->Val[p] = Close(p, sl, r);
+        if (const SigId *proj = ProjAt.Find(MemberKey(rec, i))) members.emplace_back(*proj, Sigs.Child(rec, i));
+    // Delay lines terminate traversal through recursive projections.
+    for (const auto &[p, _] : members) LineOf(p);
+    for (const auto &[p, definition] : members) {
+        const Reg r = Emit(definition);
+        Sc->Val[p] = Sc->Line[p] == NoField ? r : Close(p, Open(p), r);
     }
     Sc->Rec[rec] = 2;
-    return !Failed;
 }
 
 Reg Lowering::Emit(SigId id) {
-    if (const auto it = Sc->Val.find(id); it != Sc->Val.end()) return it->second;
-    if (Failed) return NoReg;
+    if (const Reg *known = Sc->Val.Find(id)) return *known;
     Scope *const scope = Sc;
-    const bool entered = scope->Active.insert(id).second;
+    const bool entered = !std::exchange(scope->Active[id], true);
     const Reg r = EmitNode(id);
-    if (entered) scope->Active.erase(id);
+    if (entered) scope->Active[id] = false;
     return r;
 }
 
 Reg Lowering::EmitNode(SigId id) {
-    const SigNode n = Sigs.Get(id); // Copy before arena growth.
+    const Node &n = Sigs.Get(id);
     const SigKind k = SigKind(n.Kind);
-    const Band b = BandOf[id];
-    const std::vector<SigId> kids(Sigs.Children(id).begin(), Sigs.Children(id).end());
+    const Band b = BandOf(id);
+    std::span<const SigId> kids = Sigs.Children(id);
 
     // Allocate delay lines on the producer through forwarding nodes.
     switch (k) {
-        case SigKind::Error: return Fail("an error node reached lowering", id), NoReg;
-        case SigKind::Rec: return Fail("a group reached lowering other than through a projection", id), NoReg;
-        case SigKind::Gen: return Fail("a generator reached lowering other than through a table", id), NoReg;
+        case SigKind::Rec: Fail("a group reached lowering other than through a projection", id);
+        case SigKind::Gen: Fail("a generator reached lowering other than through a table", id);
 
         // Emit the attached operand to retain its side effects.
         case SigKind::Attach: {
             const Reg r = Emit(kids[0]);
             Emit(kids[1]);
-            if (Failed) return NoReg;
-            if (LineOf(id) == NoField) return Sc->Val[id] = r;
-            const Slot sl = Open(id);
-            return Sc->Val[id] = Close(id, sl, r);
+            return Sc->Val[id] = LineOf(id) == NoField ? r : Close(id, Open(id), r);
         }
-        case SigKind::Control: {
-            Emit(kids[1]);
-            const Reg r = Emit(kids[0]);
-            return Failed ? NoReg : (Sc->Val[id] = r);
-        }
-        case SigKind::Proj: {
-            if (!EmitRec(kids[0])) return NoReg;
-            if (const auto it = Sc->Val.find(id); it != Sc->Val.end()) return it->second;
-            return Fail("a group's body reaches its own projection without a delay", id), NoReg;
-        }
-        case SigKind::Extended: {
-            const Ext e = Ext(n.Form);
+        case SigKind::Control: Emit(kids[1]); return Sc->Val[id] = Emit(kids[0]);
+        case SigKind::Proj:
+            EmitRec(kids[0]);
+            if (const Reg *known = Sc->Val.Find(id)) return *known;
+            Fail("a group's body reaches its own projection without a delay", id);
+        case SigKind::Extended:
             // Asserted bounds apply during interval analysis.
-            if (e == Ext::AssertBounds) {
-                const Reg r = Emit(kids[2]);
-                return Failed ? NoReg : (Sc->Val[id] = r);
-            }
-            // Interval queries emit constants.
-            if (e == Ext::Lowest || e == Ext::Highest) {
-                const double v = e == Ext::Lowest ? Iv[kids[0]].Lo : Iv[kids[0]].Hi;
-                const uint64_t bits = BitsOf(v);
-                const Slot sl = Open(id);
-                const Reg dst = NewReg();
-                Instr c;
-                c.Op = uint8_t(Op::ConstReal);
-                c.Nature = Nature::Real;
-                c.Dst = dst;
-                c.Imm = uint32_t(bits);
-                c.Aux = uint32_t(bits >> 32);
-                Push(b, c);
-                return Sc->Val[id] = Close(id, sl, dst);
-            }
+            if (Ext(n.Form) == Ext::AssertBounds) return Sc->Val[id] = Emit(kids[2]);
             break;
-        }
         default: break;
     }
 
@@ -664,7 +581,7 @@ Reg Lowering::EmitNode(SigId id) {
         case SigKind::Checkbox:
         case SigKind::VSlider:
         case SigKind::HSlider:
-        case SigKind::NumEntry: return LoadValue(id, b, WidgetField(id, n.Payload), {});
+        case SigKind::NumEntry: return LoadValue(id, WidgetField(id, n.Payload));
         case SigKind::Soundfile: {
             if (!Sc->Widget.contains(id)) {
                 const uint32_t f = AddField(FieldKind::Soundfile, id, Nature::Real, 1);
@@ -675,27 +592,22 @@ Reg Lowering::EmitNode(SigId id) {
         }
         case SigKind::WRTbl: {
             const uint32_t f = EmitTable(id);
-            if (f == NoField) return NoReg;
             if (kids.size() == 4) {
                 const Reg wi = Emit(kids[2]), ws = Emit(kids[3]);
-                if (Failed) return NoReg;
-                const uint32_t c = GuardOf(id);
-                if (c) SetGuard(c, GuardReg(c));
+                SetGuard(GuardOf(id));
                 Push(b, Op::StoreField, NoReg, f, {wi, ws});
-                if (c) SetGuard(0, NoReg);
+                SetGuard(0);
             }
             // Table dependencies order reads after writes.
             return Sc->Val[id] = NoReg;
         }
         case SigKind::RDTbl: {
             const SigId tbl = kids[0];
-            if (Sigs.KindOf(tbl) != SigKind::WRTbl) return Fail("a table read whose table is not a table", id), NoReg;
+            if (Sigs.KindOf(tbl) != SigKind::WRTbl) Fail("a table read whose table is not a table", id);
             Emit(tbl);
-            if (Failed) return NoReg;
             const uint32_t f = Sc->Table[tbl];
             const Reg ri = Emit(kids[1]);
-            if (Failed) return NoReg;
-            return LoadValue(id, b, f, {ri});
+            return LoadValue(id, f, {ri});
         }
         case SigKind::Waveform: {
             const std::vector<double> &w = Sigs.WaveformAt(n.Aux);
@@ -703,60 +615,56 @@ Reg Lowering::EmitNode(SigId id) {
             Plan.Fields[f].Desc = uint32_t(Plan.Waves.size());
             Plan.Waves.push_back(w);
             const uint32_t idx = AddField(FieldKind::Perm, id, Nature::Int, 1);
+            Plan.Fields[idx].Lo = 0;
+            Plan.Fields[idx].Hi = double(w.size() - 1);
             Sc->Epilogues.push_back({Scope::Epilogue::Kind::WaveIndex, idx, uint32_t(w.size()), 0, GuardOf(id)});
             const Slot sl = Open(id);
-            const Reg at = Load(b, idx, {});
+            const Reg at = Load(b, idx);
             return Sc->Val[id] = Close(id, sl, Load(b, f, {at}));
         }
         case SigKind::Delay1:
         case SigKind::Delay: {
             const SigId x = kids[0];
             const Reg d = k == SigKind::Delay1 ? IntReg(1) : Emit(kids[1]);
-            if (Failed) return NoReg;
             // Stop at projections of an in-flight group.
             if (Sigs.KindOf(x) == SigKind::Proj) {
-                if (!EmitRec(Sigs.Child(x, 0))) return NoReg;
+                EmitRec(Sigs.Child(x, 0));
             } else if (!Sc->Line.contains(x)) {
                 // A producer that reads an in-flight group at the current sample is emitted after that group.
                 // A delay of at least one sample reads only its history, which is already stored.
                 const bool history_only = k == SigKind::Delay1 || Iv[kids[1]].Lo >= 1;
-                const bool active = Sc->Active.contains(x);
+                const bool active = Sc->Active[x];
                 if (history_only && Sigs.KindOf(x) != SigKind::Prefix && (active || ReadsInFlight(x)) && LineOf(x) != NoField) {
                     if (!active) Sc->Deferred.push_back(x);
                 } else {
                     Emit(x);
-                    if (Failed) return NoReg;
                 }
             }
-            const auto at_line = Sc->Line.find(x);
-            const uint32_t xf = at_line == Sc->Line.end() ? NoField : at_line->second;
+            const uint32_t *line = Sc->Line.Find(x);
+            const uint32_t xf = line ? *line : NoField;
             if (xf == NoField) {
                 // Reads with a nonzero delay require allocated history.
-                const auto v = Sc->Val.find(x);
-                if (v == Sc->Val.end() || Sc->Maxd[x] > 0) return Fail("a delayed read of a signal that keeps no history", id), NoReg;
-                return Sc->Val[id] = v->second;
+                const Reg *value = Sc->Val.Find(x);
+                if (!value || Sc->Maxd[x] > 0) Fail("a delayed read of a signal that keeps no history", id);
+                return Sc->Val[id] = Reg(*value);
             }
-            Reg done;
-            if (Already(id, done)) return done;
+            if (const Reg *known = Sc->Val.Find(id)) return *known;
             const Reg ri = ReadIndex(xf, d, k == SigKind::Delay && Sigs.IsInt(kids[1]) && Sigs.IntValue(kids[1]) == 0);
-            return LoadValue(id, b, xf, {ri});
+            return LoadValue(id, xf, {ri});
         }
         // Load prefix state before storing y to preserve feedback causality.
         case SigKind::Prefix: {
             const uint32_t f = AddField(FieldKind::Perm, id, Nat[id], 1);
             Sc->Perm[id] = f;
-            if (BandOf[kids[0]] != Band::Init) return Fail("a prefix whose initial value is not constant", id), NoReg;
+            if (BandOf(kids[0]) != Band::Init) Fail("a prefix whose initial value is not constant", id);
             const Reg init = Emit(kids[0]);
-            if (Failed) return NoReg;
             Push(Band::Init, Op::StoreField, NoReg, f, {init});
-            const Reg v = Load(Band::Sample, f, {});
+            const Reg v = Load(Band::Sample, f);
             Sc->Val[id] = v;
             const Reg next = Emit(kids[1]);
-            if (Failed) return NoReg;
-            const uint32_t c = GuardOf(id);
-            if (c) SetGuard(c, GuardReg(c));
+            SetGuard(GuardOf(id));
             Push(Band::Sample, Op::StoreField, NoReg, f, {next});
-            if (c) SetGuard(0, NoReg);
+            SetGuard(0);
             return v;
         }
         default: break;
@@ -790,84 +698,80 @@ Reg Lowering::EmitNode(SigId id) {
             break;
         case SigKind::FFun:
             in.Op = uint8_t(Op::FFun);
-            in.Imm = ForeignDescOf(ForeignKind::Function, n.Payload, n.Form, kids, Boxes.SignatureAt(n.Aux).Args);
+            in.Imm = ForeignDescOf(ForeignKind::Function, n.Payload, n.Form, kids, Sigs.Str(n.Aux));
             break;
         case SigKind::BinOp: in.Op = uint8_t(Op::BinOp); break;
-        case SigKind::Extended: in.Op = uint8_t(Op::Extended); break;
+        case SigKind::Extended: {
+            in.Op = uint8_t(Op::Extended);
+            const Ext e = Ext(n.Form);
+            if (e != Ext::Lowest && e != Ext::Highest) break;
+            // Interval queries are constants.
+            const uint64_t bits = BitsOf(e == Ext::Lowest ? Iv[kids[0]].Lo : Iv[kids[0]].Hi);
+            in = {uint8_t(Op::ConstReal), 0, Nature::Real, NoReg, uint32_t(bits), uint32_t(bits >> 32)};
+            kids = {};
+            break;
+        }
         case SigKind::IntCast: in.Op = uint8_t(Op::IntCast); break;
         case SigKind::FloatCast: in.Op = uint8_t(Op::FloatCast); break;
-        case SigKind::BitCast: in.Op = uint8_t(Op::BitCast); break;
         case SigKind::Select2: in.Op = uint8_t(Op::Select2); break;
-        case SigKind::Select3: in.Op = uint8_t(Op::Select3); break;
         case SigKind::SoundfileLength: in.Op = uint8_t(Op::SoundfileLength); break;
         case SigKind::SoundfileRate: in.Op = uint8_t(Op::SoundfileRate); break;
         case SigKind::SoundfileBuffer: in.Op = uint8_t(Op::SoundfileRead); break;
         case SigKind::VBargraph:
         case SigKind::HBargraph: break;
-        default: return Fail("no lowering for this node", id), NoReg;
+        default: Fail("no lowering for this node", id);
     }
 
-    if (k == SigKind::VBargraph || k == SigKind::HBargraph) {
+    if (IsBargraph(k)) {
         // Reload the bargraph field to preserve FAUSTFLOAT rounding.
         const Reg v = Emit(kids[2]);
-        if (Failed) return NoReg;
         const uint32_t f = WidgetField(id, n.Payload);
-        Reg done;
-        if (Already(id, done)) return done;
+        if (const Reg *known = Sc->Val.Find(id)) return *known;
         const Slot sl = Open(id);
         Push(b, Op::StoreField, NoReg, f, {v});
-        return Sc->Val[id] = Close(id, sl, Load(b, f, {}));
+        return Sc->Val[id] = Close(id, sl, Load(b, f));
     }
 
     std::vector<Reg> args;
     if (k == SigKind::SoundfileLength || k == SigKind::SoundfileRate || k == SigKind::SoundfileBuffer) {
         Emit(kids[0]);
-        if (Failed) return NoReg;
         in.Imm = Sc->Widget[kids[0]];
-        for (size_t i = 1; i < kids.size(); ++i) args.push_back(Emit(kids[i]));
-    } else {
-        for (const SigId c : kids) args.push_back(Emit(c));
+        kids = kids.subspan(1);
     }
-    if (Failed) return NoReg;
-    Reg done;
-    if (Already(id, done)) return done;
+    for (const SigId c : kids) args.push_back(Emit(c));
+    if (const Reg *known = Sc->Val.Find(id)) return *known;
 
     const Slot sl = Open(id);
-    if (Failed) return NoReg;
     const Reg dst = NewReg();
     in.Dst = dst;
-    in.Args = PushArgs(args);
-    in.ArgCount = uint32_t(args.size());
-    Push(b, in);
-    if (k == SigKind::Int) Sc->Ints.emplace(Sigs.IntValue(id), dst);
+    Push(b, in, args);
+    if (k == SigKind::Int) Sc->Ints.Insert(Sigs.IntValue(id), dst);
     return Sc->Val[id] = Close(id, sl, dst);
 }
 
 void Lowering::EmitEpilogue() {
-    SetGuard(0, NoReg);
+    SetGuard(0);
     // Use indices because emission can grow the vector.
-    for (size_t e = 0; e < Sc->Epilogues.size() && !Failed; ++e) {
+    for (size_t e = 0; e < Sc->Epilogues.size(); ++e) {
         const Scope::Epilogue ep = Sc->Epilogues[e];
-        const Reg g = ep.Cond ? GuardReg(ep.Cond) : NoReg;
-        if (Failed) return;
-        SetGuard(ep.Cond, g);
+        SetGuard(ep.Cond);
         switch (ep.Kind) {
             case Scope::Epilogue::Kind::Shift:
                 for (int32_t i = ep.MaxDelay; i >= 1; --i) {
                     const Reg from = IntReg(i - 1), to = IntReg(i);
-                    SetGuard(ep.Cond, g); // IntReg closes the active guard.
+                    SetGuard(ep.Cond); // IntReg closes the active guard.
                     const Reg r = Load(Band::Sample, ep.Field, {from});
                     Push(Band::Sample, Op::StoreField, NoReg, ep.Field, {to, r});
                 }
                 break;
             case Scope::Epilogue::Kind::Iota: {
-                const Reg cur = Load(Band::Sample, ep.Field, {});
+                const Reg cur = Load(Band::Sample, ep.Field);
                 const Reg nxt = Bin(BinOpCode::Add, cur, IntReg(1));
                 Push(Band::Sample, Op::StoreField, NoReg, ep.Field, {nxt});
                 break;
             }
             case Scope::Epilogue::Kind::WaveIndex: {
-                const Reg cur = Load(Band::Sample, ep.Field, {});
+                const Reg cur = Load(Band::Sample, ep.Field);
                 const Reg inc = Bin(BinOpCode::Add, IntReg(1), cur);
                 const Reg nxt = Bin(BinOpCode::Rem, inc, IntReg(int32_t(ep.Size)));
                 Push(Band::Sample, Op::StoreField, NoReg, ep.Field, {nxt});
@@ -875,7 +779,7 @@ void Lowering::EmitEpilogue() {
             }
         }
     }
-    SetGuard(0, NoReg);
+    SetGuard(0);
 }
 
 void Prune(Plan &p) {
@@ -894,15 +798,11 @@ void Prune(Plan &p) {
     }
 }
 
-std::expected<void, std::string> Lowering::Run() {
-    Nat = InferNatures(Sigs);
-    BandOf = AssignBands(InferVariability(Sigs));
-    Iv = InferIntervals(Sigs);
-
+void Lowering::Run() {
     Scope main;
     for (size_t b = 0; b < Plan.Bands.size(); ++b) main.Target[b] = &Plan.Bands[b];
     auto maxd = MaxDelays(Sigs, Iv, Roots);
-    if (!maxd) return std::unexpected(std::move(maxd).error());
+    if (!maxd) throw std::runtime_error(maxd.error());
     main.Maxd = *std::move(maxd);
     Sc = &main;
 
@@ -912,80 +812,30 @@ std::expected<void, std::string> Lowering::Run() {
     }
 
     std::vector<Reg> outs;
-    for (const SigId r : Roots) {
-        outs.push_back(Emit(r));
-        if (Failed) return std::unexpected(std::move(Why));
-    }
+    for (const SigId r : Roots) outs.push_back(Emit(r));
     EmitDeferred();
-    if (Failed) return std::unexpected(std::move(Why));
-    SetGuard(0, NoReg);
+    SetGuard(0);
     for (size_t i = 0; i < outs.size(); ++i) Push(Band::Sample, Op::Output, NoReg, uint32_t(i), {outs[i]});
     EmitEpilogue();
     Plan.Outputs = int32_t(Roots.size());
-    if (Failed) return std::unexpected(std::move(Why));
     Prune(Plan);
-    return {};
 }
 
 } // namespace
 
-namespace {
-
-// The evaluator simplifies constants with the same sum normalization setting as the graph.
-BoxId Evaluate(Session &s, const std::string &path, bool add_normal_form) {
-    if (s.Eval.AddNormalForm != add_normal_form) {
-        s.Eval.AddNormalForm = add_normal_form;
-        s.Eval.ClearMemo();
-    }
-    return s.Process(path);
-}
-
-} // namespace
-
-Graph::Graph(Session &s, const std::string &path, Signals &sigs, bool add_normal_form, MathBindings math)
-    : Prop(s.Boxes, s.Terms, sigs, math), Box(Evaluate(s, path, add_normal_form)), Arity(s.Boxes.ArityOf(Box)), Ok(!s.Boxes.IsError(Box) && Arity.Known) {
-    if (!Ok) return;
-    const auto reject = [this](Code code, std::string payload) {
-        Prop.Diags.push_back({.Code = code, .Payload = std::move(payload)});
-        Ok = false;
-    };
-    if (Arity.Outs == 0) {
-        reject(Code::PropNoOutput, {});
-        return;
-    }
-    const size_t divisions = sigs.DivisionsByZero.size();
-    Outs = Normalize(sigs, Prop.Run(Box, Arity.Ins), add_normal_form);
-    if (sigs.DivisionsByZero.size() > divisions) reject(Code::PropDivisionByZero, std::string(DivisionName(sigs, sigs.DivisionsByZero[divisions])));
-}
-
-const std::vector<SigId> &Graph::Lowered() const {
-    if (!HasLowered || LoweredFrom != Outs) {
-        const size_t divisions = Prop.Sigs.DivisionsByZero.size();
-        LoweredOuts = PropagateConstants(Prop.Sigs, Outs, LoweredMemo);
-        LoweredDividesByZero = Prop.Sigs.DivisionsByZero.size() > divisions;
-        LoweredFrom = Outs;
-        HasLowered = true;
-    }
-    return LoweredOuts;
-}
-
-std::expected<Plan, std::string> Graph::Lower() const {
-    const std::vector<SigId> &roots = Lowered();
-    if (LoweredDividesByZero) return std::unexpected("a divisor is zero after constant propagation");
-    const Signals &s = Prop.Sigs;
-    Plan out;
-    out.RequiredMath = Prop.RequiredMath;
-    out.Inputs = Arity.Ins;
-    if (auto lowered = Lowering{s, Prop.Boxes, roots, out}.Run(); !lowered) return std::unexpected(std::move(lowered).error());
+std::expected<Plan, std::string> Lower(const Signals &sigs, Types &types, std::span<const SigId> roots) {
+    Lowering lowering{sigs, roots, types.Natures(roots), types.Variabilities(roots), types.Intervals(roots), {}};
+    try {
+        lowering.Run();
+    } catch (const std::runtime_error &e) { return std::unexpected(e.what()); }
+    Plan out = std::move(lowering.Plan);
     for (const Field &f : out.Fields) {
         if (f.Kind != FieldKind::Widget) continue;
         if (out.Labels.size() <= f.Label) out.Labels.resize(f.Label + 1);
-        out.Labels[f.Label] = std::string(s.Str(f.Label));
+        out.Labels[f.Label] = std::string(sigs.Str(f.Label));
     }
     return out;
 }
-
-UiNode Graph::Ui(std::string_view root_name) const { return BuildUiTree(Prop.Ui, root_name, KeepCounts(Prop.Sigs, Lowered())); }
 
 uint64_t Hash(const Plan &p) {
     uint64_t h = Mix(0xA0761D6478BD642Full, uint64_t(p.Inputs));
@@ -994,8 +844,6 @@ uint64_t Hash(const Plan &p) {
     for (const Field &f : p.Fields) {
         h = Mix(h, uint64_t(f.Kind));
         h = Mix(h, uint64_t(f.Nature));
-        h = Mix(h, f.Hash); // Exclude source positions from the Plan hash.
-        h = Mix(h, f.Shape);
         h = Mix(h, f.Extent);
         h = Mix(h, f.Ring ? 1 : 0);
         h = Mix(h, uint64_t(f.MaxDelay));

@@ -1,5 +1,6 @@
+#include "Flat.h"
 #include "arm64/Program.h"
-#include "runtime/Math.h"
+#include "signal/Math.h"
 
 #include <algorithm>
 #include <bit>
@@ -51,6 +52,8 @@ struct Emit {
     };
     std::vector<Allocation> Alloc;
     std::vector<CachedField> Cached;
+    FlatMap<uint64_t, uint32_t> CachedAt; // positions in Cached by SlotKey
+    static uint64_t SlotKey(uint32_t field, uint32_t index) { return (uint64_t(field) << 32) | index; }
     uint32_t Pc = 0, ControlEnd = 0;
     std::vector<uint32_t> CallMask;
     std::vector<Reg> CallValues;
@@ -83,8 +86,8 @@ struct Emit {
         return it == Channels.end() ? 0 : it->Physical;
     }
     uint32_t CachedReg(uint32_t field, uint32_t index) const {
-        const auto it = std::ranges::find_if(Cached, [&](const CachedField &f) { return f.Field == field && f.Index == index; });
-        return it == Cached.end() ? 0 : Alloc[Plan.Regs + (it - Cached.begin())].Physical;
+        const uint32_t *at = CachedAt.Find(SlotKey(field, index));
+        return at ? Alloc[Plan.Regs + *at].Physical : 0;
     }
 
     std::optional<uint32_t> Index(const Instr &i) const {
@@ -109,6 +112,23 @@ struct Emit {
             case Ext::Rint: return 0x1e674000;
             case Ext::Round: return 0x1e664000;
             case Ext::Sqrt: return 0x1e61c000;
+            default: return 0;
+        }
+    }
+    // Comparisons have no instruction of this form, nor has the remainder of reals.
+    static uint32_t BinaryOp(BinOpCode form, bool integer) {
+        switch (form) {
+            case BinOpCode::Add: return integer ? 0x0b000000 : 0x1e602800;
+            case BinOpCode::Sub: return integer ? 0x4b000000 : 0x1e603800;
+            case BinOpCode::Mul: return integer ? 0x1b007c00 : 0x1e600800;
+            case BinOpCode::Div: return integer ? 0x1ac00c00 : 0x1e601800;
+            case BinOpCode::Rem: return integer ? 0x1b008000 : 0; // msub, after a division
+            case BinOpCode::LeftShift: return integer ? 0x1ac02000 : 0;
+            case BinOpCode::RightShift: return integer ? 0x1ac02800 : 0;
+            case BinOpCode::LRightShift: return integer ? 0x1ac02400 : 0;
+            case BinOpCode::AND: return integer ? 0x0a000000 : 0;
+            case BinOpCode::OR: return integer ? 0x2a000000 : 0;
+            case BinOpCode::XOR: return integer ? 0x4a000000 : 0;
             default: return 0;
         }
     }
@@ -159,6 +179,7 @@ struct Emit {
         const uint32_t integerBegin = channelBegin + uint32_t(Channels.size() > 2 ? Channels.size() - 2 : 0);
         Alloc.assign(Plan.Regs, {});
         Cached.clear();
+        CachedAt = {};
         for (Reg r = 0; r < Plan.Regs; ++r) Alloc[r].Type = Layout.Registers.Types[r];
         std::vector<bool> eligible(Plan.Fields.size(), band == faustlens::Band::Sample);
         for (const Instr &i : code)
@@ -198,11 +219,11 @@ struct Emit {
             }
             if ((Op(i.Op) == Op::LoadField || Op(i.Op) == Op::StoreField) && eligible[i.Imm]) {
                 const uint32_t index = *Index(i);
-                auto it = std::ranges::find_if(Cached, [&](const CachedField &f) { return f.Field == i.Imm && f.Index == index; });
-                if (it == Cached.end()) {
+                const auto [at, fresh] = CachedAt.Insert(SlotKey(i.Imm, index), uint32_t(Cached.size()));
+                if (fresh) {
                     Cached.push_back({i.Imm, index});
                     Alloc.push_back({0, uint32_t(code.size()), 0, Plan.Fields[i.Imm].Nature, Op(i.Op) == Op::StoreField});
-                } else Alloc[Plan.Regs + (it - Cached.begin())].Written |= Op(i.Op) == Op::StoreField;
+                } else Alloc[Plan.Regs + *at].Written |= Op(i.Op) == Op::StoreField;
             }
         }
         if (!counters.empty()) throw std::runtime_error("unmatched native loop begin");
@@ -286,17 +307,17 @@ struct Emit {
                 }
             }
         }
-        for (uint32_t pc = 0; pc < code.size(); ++pc) {
+        // A load shares the cached field's register unless a store changes the field before the last use.
+        std::vector<uint32_t> store(Cached.size(), UINT32_MAX); // the next store to each cached field
+        for (uint32_t pc = uint32_t(code.size()); pc-- > 0;) {
             const Instr &i = code[pc];
-            if (Op(i.Op) != Op::LoadField || Layout.Registers.Slot[i.Dst] != NoReg) continue;
+            if (Op(i.Op) != Op::LoadField && Op(i.Op) != Op::StoreField) continue;
             const auto index = Index(i);
-            if (!index) continue;
-            const uint32_t physical = CachedReg(i.Imm, *index);
-            if (!physical) continue;
-            bool safe = true;
-            for (uint32_t k = pc + 1; k < Alloc[i.Dst].End && safe; ++k)
-                safe = Op(code[k].Op) != Op::StoreField || code[k].Imm != i.Imm || Index(code[k]) != index;
-            if (safe) Alloc[i.Dst].Physical = physical;
+            const uint32_t *at = index ? CachedAt.Find(SlotKey(i.Imm, *index)) : nullptr;
+            if (!at) continue;
+            const uint32_t physical = Alloc[Plan.Regs + *at].Physical;
+            if (Op(i.Op) == Op::StoreField) store[*at] = pc;
+            else if (physical && Layout.Registers.Slot[i.Dst] == NoReg && store[*at] >= Alloc[i.Dst].End) Alloc[i.Dst].Physical = physical;
         }
         if (band == faustlens::Band::Sample && !Cached.empty() && code.size() <= LoopWords &&
             std::ranges::none_of(code, [](const Instr &i) { return Op(i.Op) == Op::GuardBegin || Op(i.Op) == Op::LoopBegin || Op(i.Op) == Op::FFun; }))
@@ -573,9 +594,9 @@ struct Emit {
                     const auto a = Ranges[args[0]], b = Ranges[args[1]];
                     if (Ext(i.Form) == Ext::Min) range = {std::min(a.Lo, b.Lo), std::min(a.Hi, b.Hi)};
                     else range = {std::max(a.Lo, b.Lo), std::max(a.Hi, b.Hi)};
-                } else if (op == Op::Select2 || op == Op::Select3) {
-                    range = Ranges[args[1]];
-                    for (Reg r : args.subspan(2)) range = {std::min(range.Lo, Ranges[r].Lo), std::max(range.Hi, Ranges[r].Hi)};
+                } else if (op == Op::Select2) {
+                    const auto a = Ranges[args[1]], b = Ranges[args[2]];
+                    range = {std::min(a.Lo, b.Lo), std::max(a.Hi, b.Hi)};
                 } else if (op == Op::IntCast && Layout.Registers.Types[args[0]] == Nature::Int) range = Ranges[args[0]];
             }
         }
@@ -624,9 +645,8 @@ struct Emit {
             } else if (op == Op::BinOp && i.Nature == Nature::Int && known[args[0]]) {
                 const auto constant = i.ArgCount == 1 ? std::optional(int32_t(i.Imm)) : known[args[1]];
                 if (constant) known[i.Dst] = IntegerBinary(BinOpCode(i.Form), *known[args[0]], *constant);
-            } else if ((op == Op::Select2 || op == Op::Select3) && known[args[0]]) {
-                const int32_t selector = *known[args[0]];
-                const Reg chosen = args[selector == 0 ? 1 : op == Op::Select3 && selector != 1 ? 3 : 2];
+            } else if (op == Op::Select2 && known[args[0]]) {
+                const Reg chosen = args[*known[args[0]] == 0 ? 1 : 2];
                 i.Op = uint8_t(i.Nature == Nature::Int ? Op::IntCast : Op::FloatCast);
                 i.Form = 0;
                 i.Args = uint32_t(Operands.size());
@@ -647,7 +667,7 @@ struct Emit {
             const Instr &i = **it;
             const Op op = Op(i.Op);
             const bool pure = op == Op::ConstInt || op == Op::ConstReal || op == Op::BinOp || op == Op::IntCast || op == Op::FloatCast || op == Op::Select2 ||
-                op == Op::Select3 || (op == Op::LoadField && Plan.Fields[i.Imm].Kind != FieldKind::Widget);
+                (op == Op::LoadField && Plan.Fields[i.Imm].Kind != FieldKind::Widget);
             if (pure && !uses[i.Dst] && Layout.Registers.Slot[i.Dst] == NoReg) it->reset();
             else
                 for (Reg r : Args(i)) ++uses[r];
@@ -746,7 +766,14 @@ struct Emit {
                 continue;
             }
             std::vector<Reg> alias(Plan.Regs, NoReg);
-            std::map<std::pair<uint32_t, uint32_t>, Reg> fields;
+            // The register holding each field's value, until a guard or a store at an unknown index.
+            struct Held {
+                Reg Value = NoReg;
+                uint32_t At = 0;
+            };
+            FlatMap<uint64_t, Held> fields;
+            std::vector<uint32_t> stored(Plan.Fields.size());
+            uint32_t guarded = 0, now = 0;
             bool stores = false;
             for (Instr i : Plan.Bands[b]) {
                 const auto original = Plan.Args(i);
@@ -755,24 +782,23 @@ struct Emit {
                     for (Reg r : original) Operands.push_back(alias[r] == NoReg ? r : alias[r]);
                 }
                 const Op op = Op(i.Op);
-                if (op == Op::GuardBegin || op == Op::GuardEnd) fields.clear();
+                ++now;
+                if (op == Op::GuardBegin || op == Op::GuardEnd) guarded = now;
                 if ((op == Op::LoadField || op == Op::StoreField) && Plan.Fields[i.Imm].Kind != FieldKind::Widget) {
                     if (const auto index = Index(i)) {
-                        const auto key = std::pair{i.Imm, *index};
+                        Held &held = fields[SlotKey(i.Imm, *index)];
                         if (op == Op::StoreField) {
                             stores = true;
                             const Reg value = Args(i).back();
-                            if (Layout.Registers.Types[value] == Plan.Fields[i.Imm].Nature) fields[key] = value;
-                            else fields.erase(key);
+                            held = {Layout.Registers.Types[value] == Plan.Fields[i.Imm].Nature ? value : NoReg, now};
                         } else {
-                            const auto prior = fields.find(key);
-                            if (prior != fields.end() && Layout.Registers.Slot[i.Dst] == NoReg) {
-                                alias[i.Dst] = prior->second;
+                            if (held.Value != NoReg && held.At > std::max(guarded, stored[i.Imm]) && Layout.Registers.Slot[i.Dst] == NoReg) {
+                                alias[i.Dst] = held.Value;
                                 continue;
                             }
-                            fields[key] = i.Dst;
+                            held = {i.Dst, now};
                         }
-                    } else if (op == Op::StoreField) std::erase_if(fields, [&](const auto &entry) { return entry.first.first == i.Imm; });
+                    } else if (op == Op::StoreField) stored[i.Imm] = now;
                 }
                 code.push_back(i);
             }
@@ -781,7 +807,7 @@ struct Emit {
             std::vector<bool> moved(code.size());
             std::vector<uint32_t> defined(Plan.Regs);
             std::vector<uint32_t> fieldBarrier(Plan.Fields.size());
-            std::map<std::pair<uint32_t, uint32_t>, uint32_t> access;
+            FlatMap<uint64_t, uint32_t> access;
             uint32_t barrier = 0;
             for (uint32_t pc = 0; pc < code.size(); ++pc) {
                 const Instr &i = code[pc];
@@ -794,16 +820,16 @@ struct Emit {
                     fieldBarrier[i.Imm] = pc + 1;
                     continue;
                 }
-                const auto key = std::pair{i.Imm, *index};
+                uint32_t &accessed = access[SlotKey(i.Imm, *index)];
                 if (op == Op::StoreField) {
-                    uint32_t earliest = std::max({barrier, fieldBarrier[i.Imm], access[key]});
+                    uint32_t earliest = std::max({barrier, fieldBarrier[i.Imm], accessed});
                     for (Reg r : Args(i)) earliest = std::max(earliest, defined[r]);
                     if (earliest < pc) {
                         before[earliest].push_back(i);
                         moved[pc] = true;
                     }
                 }
-                access[key] = pc + 1;
+                accessed = pc + 1;
             }
             std::vector<Instr> scheduled;
             scheduled.reserve(code.size());
@@ -1285,46 +1311,20 @@ struct Emit {
                     Value(i.Dst, true, true, dst);
                     return;
                 }
-                uint32_t op = 0;
-                switch (form) {
-                    case BinOpCode::Add: op = integer ? 0x0b000000 : 0x1e602800; break;
-                    case BinOpCode::Sub: op = integer ? 0x4b000000 : 0x1e603800; break;
-                    case BinOpCode::Mul: op = integer ? 0x1b007c00 : 0x1e600800; break;
-                    case BinOpCode::Div: op = integer ? 0x1ac00c00 : 0x1e601800; break;
-                    case BinOpCode::Rem:
-                        if (integer) {
-                            Binary(0x1ac00c00, 12, x, y); // sdiv
-                            op = 0x1b008000 | x << 10; // msub
-                        } else {
-                            Move(false, x, 0);
-                            Move(false, y, 1);
-                            CallRegisters(true);
-                            Invoke(Binding::Math, uint32_t(Ext::Fmod));
-                            Result(i, false, 0);
-                            return;
-                        }
-                        break;
-                    case BinOpCode::LeftShift:
-                        if (integer) op = 0x1ac02000;
-                        break;
-                    case BinOpCode::RightShift:
-                        if (integer) op = 0x1ac02800;
-                        break;
-                    case BinOpCode::LRightShift:
-                        if (integer) op = 0x1ac02400;
-                        break;
-                    case BinOpCode::AND:
-                        if (integer) op = 0x0a000000;
-                        break;
-                    case BinOpCode::OR:
-                        if (integer) op = 0x2a000000;
-                        break;
-                    case BinOpCode::XOR:
-                        if (integer) op = 0x4a000000;
-                        break;
-                    default: break;
+                if (!integer && form == BinOpCode::Rem) {
+                    Move(false, x, 0);
+                    Move(false, y, 1);
+                    CallRegisters(true);
+                    Invoke(Binding::Math, uint32_t(Ext::Fmod));
+                    Result(i, false, 0);
+                    return;
                 }
+                uint32_t op = BinaryOp(form, integer);
                 if (!op) break;
+                if (form == BinOpCode::Rem) {
+                    Binary(0x1ac00c00, 12, x, y); // sdiv
+                    op |= x << 10;
+                }
                 const uint32_t dst = integer == (i.Nature == Nature::Int) ? Dst(i.Dst, integer ? 9 : 0) : (integer ? 9 : 0);
                 Binary(op, dst, form == BinOpCode::Rem ? 12 : x, y);
                 Result(i, integer, dst);
@@ -1337,18 +1337,13 @@ struct Emit {
             case Op::SoundfileLength:
             case Op::SoundfileRate:
             case Op::SoundfileRead: Sound(i, args); return;
-            case Op::Select2:
-            case Op::Select3: {
+            case Op::Select2: {
                 const bool integer = i.Nature == Nature::Int;
                 const uint32_t selector = IntReg(args[0]), dst = Dst(i.Dst, integer ? 10 : 0);
-                uint32_t value = integer ? IntReg(args.back(), 10) : RealReg(args.back());
-                for (size_t k = args.size() - 2; k > 0; --k) {
-                    const uint32_t candidate = integer ? IntReg(args[k], 11) : RealReg(args[k], 1);
-                    Word(0x7100001f | selector << 5 | uint32_t(k - 1) << 10); // cmp
-                    Binary(integer ? 0x1a800000 : 0x1e600c00, dst, candidate, value); // csel/fcsel eq
-                    value = dst;
-                }
-                Value(i.Dst, true, integer, value);
+                const uint32_t other = integer ? IntReg(args[2], 10) : RealReg(args[2]), zero = integer ? IntReg(args[1], 11) : RealReg(args[1], 1);
+                Word(0x7100001f | selector << 5); // cmp with 0
+                Binary(integer ? 0x1a800000 : 0x1e600c00, dst, zero, other); // csel/fcsel eq
+                Value(i.Dst, true, integer, dst);
                 return;
             }
             case Op::LoopBegin: {
@@ -1463,6 +1458,18 @@ struct Emit {
         Back(0x5400000b, tail); // b.lt
         Target(done, Words.size());
     }
+    void Instructions(std::span<const Instr> code, uint32_t begin) {
+        std::vector<size_t> guards;
+        Pc = begin;
+        for (const Instr &i : code) {
+            CallInput = CallValues[Pc];
+            CallOutput = CallValues[Pc + 1];
+            Instruction(i, guards);
+            ++Pc;
+        }
+        CallInput = CallOutput = NoReg;
+        if (!guards.empty()) throw std::runtime_error("unmatched native guard begin");
+    }
     void RunLoop(std::span<const Instr> code, faustlens::Band band, uint32_t begin, bool unroll = false) {
         if (code.empty()) return;
         Advancing = Connected && code.size() > 6 && std::ranges::none_of(code, [&](const Instr &i) {
@@ -1475,16 +1482,7 @@ struct Emit {
         if (Connected)
             while (Words.size() % 4) Word(0xd503201f); // nop
         const size_t loop = Words.size();
-        std::vector<size_t> guards;
-        Pc = begin;
-        for (const Instr &i : code) {
-            CallInput = CallValues[Pc];
-            CallOutput = CallValues[Pc + 1];
-            Instruction(i, guards);
-            ++Pc;
-        }
-        CallInput = CallOutput = NoReg;
-        if (!guards.empty()) throw std::runtime_error("unmatched native guard begin");
+        Instructions(code, begin);
         const size_t end = Words.size(), relocations = Relocations.size();
         bool peeled = false;
         if (band == faustlens::Band::Sample && end - loop <= LoopWords) {
@@ -1497,6 +1495,7 @@ struct Emit {
                     while (Words.size() % 4) Word(0xd503201f); // nop
                 const size_t body = Words.size();
                 Pc = begin;
+                std::vector<size_t> guards;
                 for (const auto &i : steady) {
                     if (i) Instruction(*i, guards);
                     ++Pc;
@@ -1541,14 +1540,7 @@ struct Emit {
         }
         for (const auto &base : Bases) FieldAddress(base.Field, base.Physical);
         for (const auto &target : MathTargets) Address(Binding::Math, target.Index, target.Physical);
-        std::vector<size_t> guards;
-        for (Pc = 0; Pc < begin; ++Pc) {
-            CallInput = CallValues[Pc];
-            CallOutput = CallValues[Pc + 1];
-            Instruction(instructions[Pc], guards);
-        }
-        CallInput = CallOutput = NoReg;
-        if (!guards.empty()) throw std::runtime_error("unmatched native control guard begin");
+        Instructions(std::span(instructions).first(begin), 0);
         Pool(true); // Resolve control literals before emitting alternative sample loops.
         std::optional<size_t> empty;
         if (band == faustlens::Band::Sample && !code.empty()) empty = Branch(0x34000000 | Context[4], true);

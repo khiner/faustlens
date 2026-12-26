@@ -61,6 +61,17 @@ template<class Admit> std::vector<std::pair<StrId, std::vector<ValueId>>> GroupC
     return out;
 }
 
+std::string_view Basename(std::string_view path) { return path.substr(path.find_last_of('/') + 1); }
+
+// Each definition replaces the same name from an earlier import.
+void AddImport(std::vector<Binding> &imported, std::span<const Binding> from) {
+    for (const Binding &b : from) {
+        const auto seen = std::ranges::find(imported, b.Name, &Binding::Name);
+        if (seen == imported.end()) imported.push_back(b);
+        else *seen = b;
+    }
+}
+
 } // namespace
 
 void MetaSet::Add(std::string key, std::string value) {
@@ -69,8 +80,9 @@ void MetaSet::Add(std::string key, std::string value) {
     Entries.emplace_back(std::move(key), std::move(value));
 }
 
-Evaluator::Evaluator(faustlens::Terms &t, faustlens::Boxes &b, faustlens::Envs &e)
-    : Terms(t), Boxes(b), Envs(e), ProcessName(Terms.InternStr("process")), LetrecBody(Terms.InternStr(" LETRECBODY")) {
+Evaluator::Evaluator(faustlens::Session &s, std::string root, bool add_normal_form)
+    : Session(s), Terms(s.Terms), Root(std::move(root)), AddNormalForm(add_normal_form), ProcessName(Terms.InternStr("process")),
+      LetrecBody(Terms.InternStr(" LETRECBODY")) {
     // Use a name unavailable in source syntax to avoid letrec projection collisions.
     ConstProp.Constants = true;
 }
@@ -84,27 +96,47 @@ BoxId Evaluator::Fail(Code code, ValueId subject, std::string payload) {
     return Boxes.Error;
 }
 
-void Evaluator::ClearMemo() {
-    Memo.clear();
-    PmMemo.clear();
-    // Propagate again after a change so that a constant zero divisor is reported again.
-    NumericMemo.clear();
-    ConstProp.Memo.clear();
-    Symbolic.clear();
-    SymbolicEnvs.clear();
+BoxId Evaluator::Process() {
+    const EnvId env = Layer(Root).value_or(NilEnv);
+    // Add the filename before evaluation so failures retain it and explicit declarations remain first.
+    const std::string_view file = Basename(Root);
+    if (!std::ranges::contains(Metadata.Entries, "name", [](const auto &e) { return e.first; })) {
+        Metadata.Add("name", std::string(file.ends_with(".dsp") && file.size() > 4 ? file.substr(0, file.size() - 4) : file));
+    }
+    Metadata.Add("filename", std::string(file));
+    if (env == NilEnv) return Boxes.Error;
+    return ToSymbolic(Eval(Terms.MakeLeaf(Kind::Ident, ProcessName), env));
 }
 
-EnvId Evaluator::Target(EnvId env, std::string_view spec) const {
+std::vector<Diagnostic> Evaluator::Diagnostics() const {
+    std::vector<Diagnostic> all;
+    for (const auto &[path, _] : Inputs.Files) all.append_range(Session.TermsOf(path).Diags);
+    std::vector<Diagnostic> evaluated = Diags;
+    SortAndDedupe(evaluated);
+    all.append_range(std::move(evaluated));
+    return all;
+}
+
+std::optional<std::string> Evaluator::Resolve(const std::string &importer, const std::string &spec) {
+    const auto [target, added] = Inputs.Targets.try_emplace({importer, spec});
+    if (added) target->second = Session.Resolve(spec, importer);
+    return target->second;
+}
+
+EnvId Evaluator::Target(EnvId env, const std::string &spec) {
     const uint32_t file = Envs.ResolutionOf(env);
-    if (file == NoResolution || !Resolve) return NilEnv;
-    return Resolve(Terms.Str(file), spec);
+    if (file == NoResolution) return NilEnv;
+    const auto target = Resolve(std::string(Terms.Str(file)), spec);
+    return target ? Layer(*target).value_or(NilEnv) : NilEnv;
 }
 
 BoxId Evaluator::Compose(BoxKind kind, BoxId a, BoxId b, ValueId subject, bool fold) {
     if (Boxes.IsError(a) || Boxes.IsError(b)) return Boxes.Error;
     if (!Boxes.Composable(kind, a, b)) {
         const Arity x = Boxes.ArityOf(a), y = Boxes.ArityOf(b);
-        return Fail(Code::EvalArityMismatch, subject, std::format("{} against {}", x.Outs, y.Ins));
+        return Fail(
+            Code::EvalArityMismatch, subject, std::format("{} output{} against {} input{}", x.Outs, x.Outs == 1 ? "" : "s", y.Ins, y.Ins == 1 ? "" : "s")
+        );
     }
     const BoxId re = Boxes.Make(kind, 0, 0, 0, {a, b});
     if (kind != BoxKind::Seq || !fold) return re;
@@ -133,7 +165,7 @@ BoxId Evaluator::Compose(BoxKind kind, BoxId a, BoxId b, ValueId subject, bool f
 std::vector<SigId> Evaluator::ConstantSignals(BoxId b, ValueId subject, bool &divides_by_zero) {
     const size_t divisions = ConstSigs.DivisionsByZero.size();
     std::vector<SigId> out = ConstProp.Run(b, 0);
-    ConstProp.Diags.clear();
+    if (!std::exchange(ConstProp.Diags, {}).empty()) return {};
     if (out.size() == 1) out[0] = SimplifyConstant(ConstSigs, out[0], AddNormalForm);
     divides_by_zero = ConstSigs.DivisionsByZero.size() > divisions;
     if (divides_by_zero) Raise(Code::PropDivisionByZero, subject, std::string(DivisionName(ConstSigs, ConstSigs.DivisionsByZero[divisions])));
@@ -147,11 +179,13 @@ BoxId Evaluator::Numeric(BoxId box, ValueId subject) {
     const BoxId b = ToSymbolic(box);
     const Arity a = Boxes.ArityOf(b);
     if (Boxes.IsError(b) || !a.Known || a.Ins != 0 || a.Outs != 1) return NoBox;
-    if (const auto it = NumericMemo.find(b); it != NumericMemo.end()) return it->second;
+    if (const BoxId *known = NumericMemo.Find(b)) return *known;
 
     bool divides_by_zero = false;
-    const SigId v = ConstantSignals(b, subject, divides_by_zero)[0];
+    const std::vector<SigId> sigs = ConstantSignals(b, subject, divides_by_zero);
     BoxId r = NoBox;
+    if (sigs.empty()) return NumericMemo[b] = r;
+    const SigId v = sigs[0];
     if (divides_by_zero) r = Boxes.Error;
     else if (ConstSigs.KindOf(v) == SigKind::Int) r = Boxes.MakeInt(ConstSigs.IntValue(v));
     else if (ConstSigs.KindOf(v) == SigKind::Real) r = Boxes.MakeReal(ConstSigs.RealValue(v));
@@ -161,8 +195,8 @@ BoxId Evaluator::Numeric(BoxId box, ValueId subject) {
 std::optional<std::vector<Num>> Evaluator::Literals(BoxId b) {
     const Arity a = Boxes.ArityOf(b);
     if (!a.Known || a.Ins != 0) return std::nullopt;
-    std::vector<SigId> sigs = ConstProp.Run(b, 0);
-    ConstProp.Diags.clear();
+    const std::vector<SigId> sigs = ConstProp.Run(b, 0);
+    if (!std::exchange(ConstProp.Diags, {}).empty()) return std::nullopt;
     std::vector<Num> out;
     for (const SigId v : sigs) {
         if (ConstSigs.KindOf(v) == SigKind::Int) out.push_back(Num::Int(ConstSigs.IntValue(v)));
@@ -350,35 +384,70 @@ std::vector<Binding> Evaluator::BindingsFromDefs(std::span<const ValueId> defs, 
     return out;
 }
 
-FileLayer
-Evaluator::BuildLayer(std::span<const ValueId> stmts, EnvId parent, StrId file, std::string_view file_key, bool is_root, std::span<const Binding> imported) {
-    // Report every excluded definition.
-    constexpr uint16_t BuildMode = Double;
-    const auto admitted = [&](ValueId s) {
-        const uint16_t v = Terms.Get(s).Variants;
-        if (v == 0 || (v & BuildMode) != 0) return true;
-        Raise(Code::InfoPrecisionFiltered, s, {}, Severity::Info);
-        return false;
-    };
+std::optional<EnvId> Evaluator::Layer(const std::string &path) {
+    const auto [layer, added] = Layers.try_emplace(path);
+    if (!added) return layer->second;
+    const ValueId root = Session.TermsOf(path).Root;
+    Inputs.Files.emplace(path, root);
+    if (root == NoTerm) return layer->second = NilEnv;
 
+    // Component and library targets are read when evaluation reaches them.
+    const std::vector<ValueId> statements = TermKids(root);
+    std::vector<Binding> imported;
+    for (const ValueId s : statements) {
+        if (Terms.KindOf(s) != Kind::Import) continue;
+        const std::string spec(StripQuotes(Terms.Lexeme(s)));
+        const auto target = Resolve(path, spec);
+        if (!target) {
+            Raise(Code::ResFileNotFound, s, spec);
+            continue;
+        }
+        const auto sub = Layer(*target);
+        if (!sub) {
+            Raise(Code::ResImportCycle, s, spec);
+            continue;
+        }
+        AddImport(imported, Envs.Bindings(*sub));
+    }
+
+    const std::string_view file = Basename(path);
+    for (const ValueId s : statements) {
+        if (Terms.KindOf(s) != Kind::Declare || !Admitted(s)) continue;
+        const std::string_view key = Terms.Lexeme(s);
+        Metadata.Add(path == Root ? std::string(key) : std::format("{}/{}", file, key), Unquote(Terms.Lexeme(Terms.Child(s, 0))));
+    }
+    return layer->second = BuildLayer(statements, NilEnv, Terms.InternStr(path), file, imported);
+}
+
+EnvId Evaluator::EnvironmentLayer(ValueId environment, EnvId env) {
+    const std::vector<ValueId> statements = TermKids(environment);
+    std::vector<Binding> imported;
+    for (const ValueId s : statements) {
+        if (Terms.KindOf(s) != Kind::Import) continue;
+        const EnvId target = Target(env, Unquote(Terms.Lexeme(s)));
+        if (target == NilEnv) continue;
+        AddImport(imported, Envs.Bindings(target));
+    }
+    return BuildLayer(statements, env, Envs.ResolutionOf(env), "", imported);
+}
+
+bool Evaluator::Admitted(ValueId stmt) {
+    const uint16_t variants = Terms.Get(stmt).Variants;
+    if (variants == 0 || (variants & Double) != 0) return true;
+    Raise(Code::InfoPrecisionFiltered, stmt, {}, Severity::Info);
+    return false;
+}
+
+EnvId Evaluator::BuildLayer(std::span<const ValueId> stmts, EnvId parent, StrId file, std::string_view file_key, std::span<const Binding> imported) {
     std::map<StrId, std::vector<std::pair<std::string, std::string>>> per_definition;
     for (const ValueId s : stmts) {
-        if (Terms.KindOf(s) != Kind::DeclareDef || !admitted(s)) continue;
+        if (Terms.KindOf(s) != Kind::DeclareDef || !Admitted(s)) continue;
         const std::string key = std::format("{}/{}:{}", file_key, Terms.Lexeme(s), Unquote(Terms.Lexeme(Terms.Child(s, 0))));
         per_definition[Terms.Get(s).Payload].emplace_back(key, Unquote(Terms.Lexeme(Terms.Child(s, 1))));
     }
 
-    FileLayer out;
-    for (const ValueId s : stmts) {
-        if (Terms.KindOf(s) != Kind::Declare || !admitted(s)) continue;
-        std::string key(Terms.Lexeme(s));
-        if (!is_root) key = std::format("{}/{}", file_key, key);
-        out.Meta.Add(std::move(key), Unquote(Terms.Lexeme(Terms.Child(s, 0))));
-    }
-
-    out.Bindings.assign(imported.begin(), imported.end());
-
-    for (const auto &[name, clauses] : GroupClauses(Terms, stmts, admitted)) {
+    std::vector<Binding> bindings(imported.begin(), imported.end());
+    for (const auto &[name, clauses] : GroupClauses(Terms, stmts, [this](ValueId s) { return Admitted(s); })) {
         Binding b;
         b.Name = name;
         b.Kind = BindKind::Definition;
@@ -387,25 +456,22 @@ Evaluator::BuildLayer(std::span<const ValueId> stmts, EnvId parent, StrId file, 
             MetaGroups.push_back(it->second);
             b.Meta = uint32_t(MetaGroups.size() - 1);
         }
-        const auto clash = std::ranges::find_if(out.Bindings, [&](const Binding &x) { return x.Name == name; });
-        if (clash != out.Bindings.end()) {
+        const auto clash = std::ranges::find(bindings, name, &Binding::Name);
+        if (clash != bindings.end()) {
             if (clash->Id != b.Id || clash->Kind != b.Kind) Raise(Code::EvalRedefinition, NoTerm, std::string(Terms.Str(name)));
             *clash = b;
         } else {
-            out.Bindings.push_back(b);
+            bindings.push_back(b);
         }
     }
-
-    out.Env = Envs.Push(parent, out.Bindings, false, file);
-    return out;
+    return Envs.Push(parent, bindings, false, file);
 }
 
 BoxId Evaluator::Eval(ValueId t, EnvId env) {
     const uint64_t key = (uint64_t(t) << 32) | env;
-    if (const auto it = Memo.find(key); it != Memo.end()) {
+    if (const BoxId *known = Memo.Find(key)) {
         // An in-flight memo key detects evaluation cycles such as `foo = foo`.
-        if (it->second == InFlight) return Fail(Code::EvalLoopDetected, t);
-        return it->second;
+        return *known == InFlight ? Fail(Code::EvalLoopDetected, t) : *known;
     }
     if (Depth >= MaxEvalDepth) return Fail(Code::EvalDepthExceeded, t);
     Memo[key] = InFlight;
@@ -423,7 +489,7 @@ BoxId Evaluator::Eval(ValueId t, EnvId env) {
 
 BoxId Evaluator::EvalBinding(const Binding &b, EnvId layer) {
     if (b.Meta != 0xFFFFFFFFu)
-        for (const auto &[k, v] : MetaGroups[b.Meta]) Meta.Add(k, v);
+        for (const auto &[k, v] : MetaGroups[b.Meta]) Metadata.Add(k, v);
     switch (b.Kind) {
         case BindKind::Value: return b.Id;
         case BindKind::Term: return Eval(b.Id, NilEnv);
@@ -445,11 +511,6 @@ BoxId Evaluator::EvalIdent(StrId name, EnvId env, ValueId subject) {
         }
     }
     return Fail(Code::EvalUnboundName, subject, std::string(Terms.Str(name)));
-}
-
-BoxId Evaluator::EvalEntry(EnvId env, StrId name) {
-    const ValueId id = Terms.MakeLeaf(Kind::Ident, name == 0 ? ProcessName : name);
-    return ToSymbolic(Eval(id, env));
 }
 
 BoxId Evaluator::RealEval(ValueId t, EnvId env, bool pattern) {
@@ -547,18 +608,7 @@ BoxId Evaluator::RealEval(ValueId t, EnvId env, bool pattern) {
             return Boxes.MakeInt(Terms.KindOf(t) == Kind::Inputs ? a.Ins : a.Outs);
         }
 
-        case Kind::Environment: {
-            std::vector<Binding> imported;
-            for (const ValueId s : kids) {
-                if (Terms.KindOf(s) != Kind::Import) continue;
-                const EnvId target = Target(env, Unquote(Terms.Lexeme(s)));
-                if (target == NilEnv) continue;
-                const auto bs = Envs.Bindings(target);
-                imported.insert(imported.end(), bs.begin(), bs.end());
-            }
-            const FileLayer layer = BuildLayer(kids, env, Envs.ResolutionOf(env), "", false, imported);
-            return Boxes.Make(BoxKind::Closure, EnvClosure, 0, layer.Env, {});
-        }
+        case Kind::Environment: return Boxes.Make(BoxKind::Closure, EnvClosure, 0, EnvironmentLayer(t, env), {});
 
         case Kind::Component:
         case Kind::Library: {

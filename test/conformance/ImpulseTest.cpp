@@ -4,7 +4,6 @@
 
 #include "signal/Plan.h"
 #include "signal/Ui.h"
-#include <bit>
 
 #include "doctest.h"
 
@@ -15,7 +14,6 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -55,12 +53,13 @@ bool Print(double v, double &out) {
 
 struct Response {
     int32_t Inputs = 0, Outputs = 0;
-    std::vector<double> Rows;
+    std::vector<double> Rows{};
     int32_t Frames = 0;
     bool Aborted = false;
 };
 
-void RunSection(Instance &dsp, std::span<const uint32_t> buttons, bool split, Response &r, bool raw = false) {
+void RunSection(Instance &dsp, bool split, Response &r, bool raw = false) {
+    const std::vector<uint32_t> buttons = dsp.ControlsOfKind(UiKind::Button);
     const int32_t nin = dsp.Inputs(), nout = dsp.Outputs();
     std::vector<std::vector<double>> in(std::max(nin, 1), std::vector<double>(Block, 0.0));
     std::vector<std::vector<double>> out(std::max(nout, 1), std::vector<double>(Block, 0.0));
@@ -160,23 +159,17 @@ Verdict Respond(const Program &prog, std::string name, const fs::path &from, int
     }
     const Plan &plan = *lowered;
 
-    const UiNode ui = prog.Ui(v.Name);
+    const UiNode ui = prog.Ui();
 
     SoundfileReader sound{nullptr, ReadHarnessSound};
-    Interp dsp(plan, ui);
-    dsp.LoadSoundfiles(&sound);
-    dsp.Init(44100);
-
-    Response r;
-    r.Inputs = plan.Inputs;
-    r.Outputs = plan.Outputs;
-    const std::vector<uint32_t> buttons = dsp.ControlsOfKind(UiKind::Button);
-    RunSection(dsp, buttons, false, r);
+    Response r{.Inputs = plan.Inputs, .Outputs = plan.Outputs};
     // The reference harness runs its second section after a first one that stopped at a NaN or an infinity.
-    Interp again(plan, ui);
-    again.LoadSoundfiles(&sound);
-    again.Init(44100);
-    RunSection(again, again.ControlsOfKind(UiKind::Button), true, r);
+    for (const bool split : {false, true}) {
+        Interp dsp(plan, ui);
+        dsp.LoadSoundfiles(&sound);
+        dsp.Init(44100);
+        RunSection(dsp, split, r);
+    }
 
     const Reference ref = ReadReference(from, want);
     if (!ref.Ok) {
@@ -199,13 +192,9 @@ Verdict Respond(const Program &prog, std::string name, const fs::path &from, int
     for (size_t k = 0; differs.empty() && k < rows; ++k) {
         const double delta = std::fabs(r.Rows[k] - ref.Rows[k]);
         if (delta <= Tolerance) continue;
-        char buf[1024];
-        std::snprintf(
-            buf, sizeof buf, "%s: frame %zu output %zu, %8.6f against %8.6f (delta %g)", v.Name.c_str(), k / r.Outputs, k % r.Outputs, r.Rows[k], ref.Rows[k],
-            delta
-        );
         differs = "differs beyond 2e-06";
-        v.Example = buf;
+        v.Example =
+            std::format("{}: frame {} output {}, {:.6f} against {:.6f} (delta {:g})", v.Name, k / r.Outputs, k % r.Outputs, r.Rows[k], ref.Rows[k], delta);
     }
 
     v.Why = differs;
@@ -221,14 +210,13 @@ Verdict Measure(const fs::path &path) {
 
 // Return why the program does not compile, or empty. The CLI rejects a program on the same conditions.
 std::string Rejection(const Program &prog) {
-    for (const auto &diags : {prog.Session.Diagnostics(), prog.Prop.Diags})
-        for (const Diagnostic &d : diags)
-            if (d.Severity == Severity::Error) return std::format("{}: {}", CodeName(d.Code), d.Payload);
+    for (const Diagnostic &d : prog.Diagnostics())
+        if (d.Severity == Severity::Error) return std::format("{}: {}", CodeName(d.Code), d.Payload);
     if (!prog.Ok) return "did not evaluate";
     const auto lowered = prog.Lower();
     if (!lowered) return lowered.error();
 #if defined(__APPLE__) && defined(__aarch64__)
-    if (const auto compiled = arm64::Program::Compile(*lowered, prog.Ui("example")); !compiled) return compiled.error();
+    if (const auto compiled = arm64::Program::Compile(*lowered, prog.Ui()); !compiled) return compiled.error();
 #endif
     return {};
 }
@@ -271,7 +259,6 @@ TEST_CASE("source programs and reference diagrams match the reference impulse re
         if (diagrams)
             for (auto &path : paths) path = OracleDir() / (path.stem().string() + ".box");
         const auto verdicts = MapEach<Verdict>(paths, Measure);
-        REQUIRE(verdicts.size() == paths.size());
         for (const Verdict &v : verdicts) {
             INFO(v.Name, v.Example);
             CHECK_MESSAGE(v.Why.empty(), v.Why);
@@ -291,16 +278,10 @@ TEST_CASE("upstream examples compile and respond as the reference does") {
 
 #if defined(__APPLE__) && defined(__aarch64__)
 TEST_CASE("native corpus responses and final state match the interpreter at full precision") {
-    const auto same = [](double a, double b) { return (std::isnan(a) && std::isnan(b)) || std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b); };
-    const auto paths = DspPaths();
-    REQUIRE(paths.size() == 101);
-    for (const auto &path : paths) {
-        INFO(path.string());
-        const Program program(path);
-        REQUIRE(program.Ok);
+    ForEachProgram([](const fs::path &, const Program &program) {
         const auto plan = program.Lower();
         REQUIRE(plan);
-        const auto ui = program.Ui("native");
+        const auto ui = program.Ui();
         auto compiled = arm64::Program::Compile(*plan, ui);
         REQUIRE(compiled);
         const auto bytes = (*compiled)->Encode();
@@ -319,21 +300,21 @@ TEST_CASE("native corpus responses and final state match the interpreter at full
             interp->Init(44100);
             native->Init(44100);
             Response a, b;
-            RunSection(*interp, interp->ControlsOfKind(UiKind::Button), split, a, true);
-            RunSection(*native, native->ControlsOfKind(UiKind::Button), split, b, true);
+            RunSection(*interp, split, a, true);
+            RunSection(*native, split, b, true);
             REQUIRE(a.Rows.size() == b.Rows.size());
             for (size_t k = 0; k < a.Rows.size(); ++k) {
                 INFO(k, a.Rows[k], b.Rows[k]);
-                REQUIRE(same(a.Rows[k], b.Rows[k]));
+                REQUIRE(Same(a.Rows[k], b.Rows[k]));
             }
             for (size_t f = 0; f < plan->Fields.size(); ++f)
                 for (uint32_t k = 0; k < plan->Fields[f].Extent; ++k) {
                     INFO(f, k);
                     const size_t at = interp->FieldAt[f] + k;
                     if (plan->Fields[f].Nature == Nature::Int) REQUIRE(interp->State[at].I == native->State[at].I);
-                    else REQUIRE(same(interp->State[at].D, native->State[at].D));
+                    else REQUIRE(Same(interp->State[at].D, native->State[at].D));
                 }
         }
-    }
+    });
 }
 #endif

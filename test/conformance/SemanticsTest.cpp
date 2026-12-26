@@ -48,6 +48,7 @@ const std::vector<Probe> &Probes() {
          "process = 2 ^ 3 / 3 : int, 2 ^ -1, (2 ^ 0) / 2, 3 ^ -2 + 1;",
          {},
          {{2}, {0.5}, {0.5}, {1 + 1.0 / 9}}},
+        {"a constant integer power wraps, whatever its exponent", "process = 3 ^ 21, 2 ^ 2147483647, 3 ^ 2147483647;", {}, {{1870418611}, {0}, {-1431655765}}},
         {"a pattern argument is the constant its signal simplifies to",
          "f(2) = 10; f(0) = 30; f(n) = 20; h = hslider(\"x\", 0, 0, 1, 1); process = f(0 * h + 2), f(h - h), f(select2(1, h, 2)), f(2 : mem);",
          {},
@@ -127,15 +128,13 @@ const std::vector<Probe> &Probes() {
     return probes;
 }
 
-bool Same(double got, double want) {
-    if (std::isnan(want)) return std::isnan(got);
-    return got == want;
-}
+// Zeros of either sign are equal.
+bool Agree(double got, double want) { return got == want || (std::isnan(got) && std::isnan(want)); }
 
 template<class Backend> std::string Run(const Probe &p, std::vector<std::vector<double>> &got) {
     Program const prog("/probe.dsp", p.Source);
     if (!prog.Ok) {
-        const std::vector<Diagnostic> diags = prog.Prop.Diags.empty() ? prog.Session.Diagnostics() : prog.Prop.Diags;
+        const std::vector<Diagnostic> diags = prog.Diagnostics();
         if (diags.empty()) return "did not evaluate";
         return std::format("did not evaluate: {}: {}", CodeName(diags.front().Code), diags.front().Payload);
     }
@@ -145,20 +144,9 @@ template<class Backend> std::string Run(const Probe &p, std::vector<std::vector<
     if (size_t(plan.Inputs) != p.In.size()) return std::format("declares {} inputs, not {}", plan.Inputs, p.In.size());
     if (size_t(plan.Outputs) != p.Want.size()) return std::format("declares {} outputs, not {}", plan.Outputs, p.Want.size());
 
-    std::map<uint32_t, int> const keep;
-    auto dsp = MakeExecutor<Backend>(plan, BuildUiTree(prog.Prop.Ui, "probe", keep));
+    auto dsp = MakeExecutor<Backend>(plan, {});
     dsp->Init(44100);
-
-    const int32_t frames = int32_t(p.Want[0].size());
-    std::vector<std::vector<double>> in = p.In;
-    got.assign(p.Want.size(), std::vector<double>(frames, 0));
-    std::vector<const double *> ip;
-    std::vector<double *> op;
-    ip.reserve(in.size());
-    for (std::vector<double> &c : in) ip.push_back(c.data());
-    op.reserve(got.size());
-    for (std::vector<double> &c : got) op.push_back(c.data());
-    dsp->Compute(frames, ip.data(), op.data());
+    got = Play(*dsp, int32_t(p.Want[0].size()), p.In);
     return "";
 }
 
@@ -170,23 +158,12 @@ TEST_CASE_TEMPLATE("executors satisfy Faust semantic rules", Backend, FAUSTLENS_
         std::vector<std::vector<double>> got;
         const std::string why = Run<Backend>(p, got);
         if (p.Reject) {
-            const bool rejected = why.find(p.Reject) != std::string::npos;
-            if (!rejected) MESSAGE("  ", why.empty() ? std::string("compiled") : why);
-            CHECK(rejected);
+            CHECK_MESSAGE(why.find(p.Reject) != std::string::npos, (why.empty() ? "compiled" : why));
             continue;
         }
-        if (!why.empty()) {
-            MESSAGE("  ", why);
-            CHECK(why.empty());
-            continue;
-        }
-        bool matched = true;
-        for (size_t c = 0; c < p.Want.size(); ++c)
-            for (size_t f = 0; f < p.Want[c].size(); ++f)
-                if (!Same(got[c][f], p.Want[c][f])) {
-                    MESSAGE("  output ", c, " frame ", f, ": ", got[c][f], " where the rule says ", p.Want[c][f]);
-                    matched = false;
-                }
-        CHECK(matched);
+        CHECK_MESSAGE(why.empty(), why);
+        for (size_t c = 0; c < got.size(); ++c)
+            for (size_t f = 0; f < got[c].size(); ++f)
+                CHECK_MESSAGE(Agree(got[c][f], p.Want[c][f]), "output ", c, " frame ", f, ": ", got[c][f], " where the rule says ", p.Want[c][f]);
     }
 }

@@ -24,14 +24,13 @@ struct SigTerm {
     };
 
     Kind Kind = Kind::Op;
-    std::string Text; // the operator, function, name, or label
+    std::string Text{}; // the operator, function, name, or label
     int64_t I = 0; // Int, and the index for Id / RecVar / Input
     double D = 0;
-    std::vector<SigTerm> Args;
+    std::vector<SigTerm> Args{};
 };
 
 struct SigFile {
-    int32_t Size = -1; // the `// Size = N` header, -1 if absent
     std::vector<SigTerm> Defs; // defs[n] is `ID_n`'s right-hand side
     SigTerm Outputs; // `SIG = (...)`, always a List
 };

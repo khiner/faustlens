@@ -140,31 +140,28 @@ TEST_CASE("Plan hashing separates programs that differ only in an instruction's 
 }
 
 TEST_CASE("Plans are well formed across the reference corpus") {
-    const auto paths = DspPaths();
-    REQUIRE(paths.size() == 101);
-    for (const auto &path : paths) {
-        INFO(path.string());
-        const Program prog(path);
-        REQUIRE(prog.Ok);
-        const auto result = prog.Lower();
-        REQUIRE_MESSAGE(result, (result ? "" : result.error()));
-        const Plan &plan = *result;
+    ForEachProgram([](const fs::path &, const Program &prog) {
+        const auto plan = prog.Lower();
+        REQUIRE_MESSAGE(plan, (plan ? "" : plan.error()));
         Check check;
-        check.Run(plan);
+        check.Run(*plan);
         for (const auto &error : check.Bad) FAIL_CHECK(error);
 
-        const auto maxd = MaxDelays(prog.Sigs, InferIntervals(prog.Sigs), prog.Lowered());
+        const auto maxd = MaxDelays(prog.Sigs, prog.Types.Intervals(prog.Lowered()), prog.Lowered());
         REQUIRE_MESSAGE(maxd, (maxd ? "" : maxd.error()));
         std::map<std::pair<SigId, uint32_t>, int> available;
-        for (const auto &line : DelayLines(prog.Sigs, *maxd, InferNatures(prog.Sigs), prog.Lowered())) {
-            CHECK(line.Extent > uint32_t(line.MaxDelay));
-            ++available[{line.Sig, line.Extent}];
-        }
+        Reachable(prog.Sigs, prog.Lowered(), [&](SigId id) {
+            if (const DelayLine line = LineFor(prog.Sigs, id, (*maxd)[id]); line.Extent > 0) {
+                CHECK(line.Extent > uint32_t(line.MaxDelay));
+                ++available[{id, line.Extent}];
+            }
+            return prog.Sigs.KindOf(id) != SigKind::Gen;
+        });
         // Unused projections can reduce the allocated delay fields.
-        for (const Field &field : plan.Fields)
+        for (const Field &field : plan->Fields)
             if (field.Kind == FieldKind::Delay && field.Loop == NoLoop) {
                 INFO(field.Sig, field.Extent);
                 CHECK(--available[{field.Sig, field.Extent}] >= 0);
             }
-    }
+    });
 }

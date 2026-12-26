@@ -42,6 +42,7 @@ target_compile_features(faustlens_syntax PUBLIC cxx_std_23)
 
 add_library(faustlens_files
     files/Vfs.cpp
+    files/Session.cpp
     "${STDLIB_CPP}")
 target_include_directories(faustlens_files PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faustlens_files PUBLIC faustlens_syntax)
@@ -52,6 +53,7 @@ add_library(faustlens_eval
     box/Box.cpp
     box/Label.cpp
     signal/Signal.cpp
+    signal/ContentHash.cpp
     signal/Simplify.cpp
     signal/Promote.cpp
     signal/Interval.cpp
@@ -60,10 +62,8 @@ add_library(faustlens_eval
     signal/Propagate.cpp
     signal/RecGroups.cpp
     eval/Env.cpp
-    eval/Fold.cpp
     eval/Eval.cpp
-    eval/Apply.cpp
-    query/Query.cpp)
+    eval/Apply.cpp)
 target_include_directories(faustlens_eval PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faustlens_eval PUBLIC faustlens_syntax faustlens_files)
 
@@ -72,6 +72,7 @@ add_library(faustlens_signal
     signal/Ui.cpp
     signal/Schedule.cpp
     signal/Plan.cpp
+    signal/Graph.cpp
     signal/Instruction.cpp)
 target_include_directories(faustlens_signal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(faustlens_signal PUBLIC faustlens_eval)
@@ -112,7 +113,7 @@ add_library(faustlens_lens EXCLUDE_FROM_ALL
     eval/Expand.cpp
     query/Snapshot.cpp
     query/Origins.cpp)
-target_link_libraries(faustlens_lens PUBLIC faustlens_eval)
+target_link_libraries(faustlens_lens PUBLIC faustlens_signal)
 
 add_library(faustlens INTERFACE)
 target_link_libraries(faustlens INTERFACE

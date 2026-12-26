@@ -67,9 +67,7 @@ int main(int argc, char **argv) {
         PrepareThread();
         CheckAllocationLogger();
         const auto path = std::filesystem::canonical(argv[1]);
-        std::ifstream file(path);
-        if (!file) throw std::runtime_error("cannot read source");
-        const std::string source{std::istreambuf_iterator<char>(file), {}};
+        const std::string source = ReadSource(path);
         const std::string backend = argv[2];
         const auto baseline = Memory::Read();
         auto compiled = Compile(path, source, backend);
@@ -125,12 +123,12 @@ int main(int argc, char **argv) {
                   << ",\"outputs\":" << outputs << ",\"compiler_heap_delta_bytes\":" << factoryMemory.Heap - baseline.Heap
                   << ",\"retained_factory_heap_bytes\":" << beforeRelease.Heap - afterRelease.Heap
                   << ",\"instance_heap_delta_bytes\":" << initialized.Heap - factoryMemory.Heap << ",\"runtime_resident_bytes\":" << initialized.Resident
-                  << ",\"post_instance_heap_delta_bytes\":" << retained.Heap - factoryMemory.Heap << ",\"allocations\":[";
-        for (size_t b = 0; b < std::size(Blocks); ++b) {
-            if (b) std::cout << ',';
-            std::cout << "{\"block\":" << Blocks[b] << ",\"first\":" << firstAllocations[b] << ",\"next_32\":" << warmAllocations[b] << '}';
-        }
-        std::cout << ']';
+                  << ",\"post_instance_heap_delta_bytes\":" << retained.Heap - factoryMemory.Heap << ",\"allocations\":";
+        size_t b = 0;
+        Array(Blocks, [&](int block) {
+            std::cout << "{\"block\":" << block << ",\"first\":" << firstAllocations[b] << ",\"next_32\":" << warmAllocations[b] << '}';
+            ++b;
+        });
 #ifdef BENCH_LLVM
         std::cout << ",\"options\":" << std::quoted(options);
 #else

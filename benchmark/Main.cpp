@@ -1,15 +1,13 @@
 #include "Bench.h"
 #include "Cases.h"
 #include "Instance.h"
-#include "query/Query.h"
 #include "runtime/Float.h"
 #include "runtime/Interp.h"
 #include "runtime/Native.h"
+#include "signal/Graph.h"
 
 #include <algorithm>
 #include <iomanip>
-#include <iostream>
-#include <sys/resource.h>
 
 using namespace faustlens;
 
@@ -32,15 +30,14 @@ int main(int argc, char **argv) {
     }
     Session session;
     session.SetBuffer(path, *file);
-    Signals signals;
     const auto begun{Clock::now()};
-    Graph graph(session, path, signals);
+    const Graph graph(session, path);
     auto plan{graph.Lower()};
     if (!plan) {
         std::cerr << plan.error();
         return 1;
     }
-    auto ui{graph.Ui(RootLabel(session.Metadata))};
+    auto ui{graph.Ui()};
     Interp interpreted{*plan, ui};
     interpreted.Init(48000);
     const double prepareMs{Ms(begun)};
@@ -62,8 +59,7 @@ int main(int argc, char **argv) {
         code_bytes = native->CodeBytes();
     }
     Instance *instance{native ? static_cast<Instance *>(native.get()) : &interpreted};
-    rusage compilation_usage{};
-    getrusage(RUSAGE_SELF, &compilation_usage);
+    const long prepare_peak_rss = PeakRss();
     ReferenceOwner reference{backend == "vector" ? chosen->Vector() : chosen->Scalar()};
     Reference &ref = reference.Dsp;
     if (ref.Inputs != instance->Inputs() || ref.Outputs != instance->Outputs()) return 2;
@@ -76,8 +72,6 @@ int main(int argc, char **argv) {
     }
     EnableFlushToZero();
     const Rendering rendering = Render(use_reference ? ref : candidate, block);
-    rusage usage{};
-    getrusage(RUSAGE_SELF, &usage);
     size_t instructions = 0;
     for (const auto &band : plan->Bands) instructions += band.size();
     std::cout << std::setprecision(17) << "{\"case\":" << std::quoted(name) << ",\"backend\":" << std::quoted(backend) << ",\"block\":" << block
@@ -89,6 +83,6 @@ int main(int argc, char **argv) {
               << ",\"render_p50_ns_per_frame\":" << Quantile(rendering.NsPerFrame, 0.5)
               << ",\"render_p95_ns_per_frame\":" << Quantile(rendering.NsPerFrame, 0.95) << ",\"max_error\":" << accuracy.Max
               << ",\"rms_error\":" << accuracy.Rms() << ",\"reference_peak\":" << accuracy.Peak << ",\"nonfinite\":" << accuracy.Nonfinite
-              << ",\"prepare_peak_rss_bytes\":" << compilation_usage.ru_maxrss << ",\"process_peak_rss_bytes\":" << usage.ru_maxrss
-              << ",\"checksum\":" << rendering.Checksum << "}\n";
+              << ",\"prepare_peak_rss_bytes\":" << prepare_peak_rss << ",\"process_peak_rss_bytes\":" << PeakRss() << ",\"checksum\":" << rendering.Checksum
+              << "}\n";
 }

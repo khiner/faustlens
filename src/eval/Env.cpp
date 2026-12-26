@@ -7,14 +7,13 @@ namespace {
 
 constexpr uint64_t Seed = 0x2545F4914F6CDD1Dull;
 
+constexpr uint64_t NameKey(EnvId e, StrId name) { return (uint64_t(e) << 32) | name; }
+
 bool Same(const Binding &a, const Binding &b) { return a.Name == b.Name && a.Kind == b.Kind && a.Id == b.Id && a.Env == b.Env && a.Meta == b.Meta; }
 
 } // namespace
 
-Envs::Envs() {
-    Nodes.push_back({});
-    Index.emplace_back();
-}
+Envs::Envs() { Nodes.push_back({}); }
 
 EnvId Envs::Push(EnvId parent, std::span<const Binding> bindings, bool barrier, uint32_t resolution) {
     uint64_t h = Mix(Seed, Nodes[parent].Hash);
@@ -26,21 +25,19 @@ EnvId Envs::Push(EnvId parent, std::span<const Binding> bindings, bool barrier, 
         h = Mix(h, b.Meta);
     }
 
-    auto &bucket = Buckets[h];
-    for (const EnvId id : bucket) {
+    const EnvId known = Layers.Find(h, [&](EnvId id) {
         const Node &n = Nodes[id];
-        if (n.Parent != parent || n.Barrier != barrier || n.Resolution != resolution || n.Count != bindings.size()) continue;
-        if (std::equal(bindings.begin(), bindings.end(), Pool.begin() + n.First, Same)) return id;
-    }
+        return n.Parent == parent && n.Barrier == barrier && n.Resolution == resolution && std::ranges::equal(bindings, Bindings(id), Same);
+    });
+    if (known != HashIndex::None) return known;
 
     const auto first = uint32_t(Pool.size());
     Pool.insert(Pool.end(), bindings.begin(), bindings.end());
     const auto id = EnvId(Nodes.size());
     Nodes.push_back({parent, first, uint32_t(bindings.size()), resolution, barrier, h});
-    Index.emplace_back();
-    // Later bindings override earlier ones.
-    for (uint32_t i = 0; i < bindings.size(); ++i) Index[id][bindings[i].Name] = i;
-    bucket.push_back(id);
+    // Later bindings override earlier ones, so they are found first.
+    for (uint32_t i = uint32_t(bindings.size()); i-- > 0;) Names.Insert(NameKey(id, bindings[i].Name), first + i);
+    Layers.Insert(h, id);
     return id;
 }
 
@@ -50,9 +47,10 @@ EnvId Envs::PushValue(EnvId parent, StrId name, BindKind kind, uint32_t id, EnvI
 }
 
 const Binding *Envs::LookupLocal(EnvId e, StrId name) const {
-    const auto &ix = Index[e];
-    const auto it = ix.find(name);
-    return it == ix.end() ? nullptr : &Pool[Nodes[e].First + it->second];
+    const Node &n = Nodes[e];
+    if (n.Count == 0) return nullptr;
+    const uint32_t at = Names.Find(NameKey(e, name), [&](uint32_t i) { return i - n.First < n.Count && Pool[i].Name == name; });
+    return at == HashIndex::None ? nullptr : &Pool[at];
 }
 
 const Binding *Envs::Lookup(EnvId e, StrId name, bool stop_at_barrier) const {

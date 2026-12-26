@@ -1,15 +1,13 @@
 #include "conformance/Sweep.h"
-#include "runtime/Native.h"
+#include "runtime/Executors.h"
 
 using namespace faustlens;
+using namespace faustlens::test;
 
 namespace {
 std::shared_ptr<const arm64::Program> Compile(const char *source) {
-    test::Program source_program("/artifact.dsp", source);
-    REQUIRE(source_program.Ok);
-    auto plan = source_program.Lower();
-    REQUIRE(plan);
-    auto program = arm64::Program::Compile(std::move(*plan), source_program.Ui("artifact"));
+    Planned planned(source);
+    auto program = arm64::Program::Compile(std::move(planned.Plan), planned.Ui);
     REQUIRE(program);
     return *program;
 }
@@ -69,21 +67,11 @@ TEST_CASE("native instances share code and retain independent state and controls
     first->Init(48000);
     second->Init(96000);
     first->SetControl(first->ControlsOfKind(UiKind::HSlider)[0], 0.25);
-    double input[] = {1, 2, 3}, output[3];
-    const double *in[] = {input};
-    double *out[] = {output};
-    first->Compute(3, in, out);
-    CHECK(output[0] == 0);
-    CHECK(output[1] == 0.25);
-    CHECK(output[2] == 0.5);
-    second->Compute(3, in, out);
-    CHECK(output[0] == 0);
-    CHECK(output[1] == 0.5);
-    CHECK(output[2] == 1);
+    CHECK(Play(*first, 3, {{1, 2, 3}}) == Samples{{0, 0.25, 0.5}});
+    CHECK(Play(*second, 3, {{1, 2, 3}}) == Samples{{0, 0.5, 1}});
     first.reset();
     CHECK_FALSE(lifetime.expired());
-    second->Compute(1, nullptr, out);
-    CHECK(output[0] == 1.5);
+    CHECK(Play(*second, 1) == Samples{{1.5}});
     second.reset();
     CHECK(lifetime.expired());
 }
@@ -104,17 +92,10 @@ TEST_CASE("one artifact binds independently to each host registry") {
     CHECK(second->Diagnostics.size() == 1);
     first->Init(48000);
     second->Init(96000);
-    double host, rate;
-    double *out[] = {&host, &rate};
-    first->Compute(1, nullptr, out);
-    CHECK(host == 0.25);
-    CHECK(rate == 48000);
-    second->Compute(1, nullptr, out);
-    CHECK(host == 0);
-    CHECK(rate == 96000);
+    CHECK(Play(*first, 1) == Samples{{0.25}, {48000}});
+    CHECK(Play(*second, 1) == Samples{{0}, {96000}});
     value = 0.75;
-    first->Compute(1, nullptr, out);
-    CHECK(host == 0.75);
+    CHECK(Play(*first, 1) == Samples{{0.75}, {48000}});
     CHECK((*decoded)->Encode() == bytes);
 }
 #endif

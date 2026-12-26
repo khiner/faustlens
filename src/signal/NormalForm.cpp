@@ -2,8 +2,11 @@
 
 #include "signal/Simplify.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
+#include <utility>
+#include <vector>
 
 namespace faustlens {
 namespace {
@@ -37,13 +40,11 @@ bool IsPow(const Signals &s, SigId t, SigId &x, int32_t &n) {
     return true;
 }
 
-int Order(const Signals &s, SigId a) { return s.Order(a); }
-
 // Store k*x^n*y^m with factors ordered by SigId.
 struct MTerm {
     Signals *Sigs;
     SigId Coef;
-    std::map<SigId, int> Factors;
+    std::vector<std::pair<SigId, int>> Factors; // factors and exponents, by ascending id
 
     MTerm(Signals &s, int32_t k) : Sigs(&s), Coef(s.MakeInt(k)) {}
     static MTerm Of(Signals &s, SigId t) {
@@ -52,13 +53,23 @@ struct MTerm {
         return m;
     }
 
+    int Exponent(SigId f) const {
+        const auto it = std::ranges::lower_bound(Factors, f, {}, &std::pair<SigId, int>::first);
+        return it != Factors.end() && it->first == f ? it->second : 0;
+    }
+    void Raise(SigId f, int q) {
+        const auto it = std::ranges::lower_bound(Factors, f, {}, &std::pair<SigId, int>::first);
+        if (it != Factors.end() && it->first == f) it->second += q;
+        else Factors.emplace(it, f, q);
+    }
+
     bool IsNotZero() const { return !IsZeroNum(*Sigs, Coef); }
     bool IsNegative() const { return !IsGEZero(*Sigs, Coef); }
 
     int Complexity() const {
         // Treat coefficients +/-1 as zero cost to terminate sign factoring.
         int c = (IsOneNum(*Sigs, Coef) || IsMinusOne(*Sigs, Coef)) ? 0 : 1;
-        for (const auto &[f, q] : Factors) c += (1 + Order(*Sigs, f)) * std::abs(q);
+        for (const auto &[f, q] : Factors) c += (1 + Sigs->Order(f)) * std::abs(q);
         return c;
     }
 
@@ -74,27 +85,20 @@ struct MTerm {
         Cleanup();
     }
 
-    void MulBy(const MTerm &m) {
-        Coef = MulNums(*Sigs, Coef, m.Coef);
-        for (const auto &[f, q] : m.Factors) Factors[f] += q;
+    void Negate() {
+        Coef = MulNums(*Sigs, Coef, Sigs->MakeInt(-1));
         Cleanup();
     }
     void DivBy(const MTerm &m) {
         Coef = DivNums(*Sigs, Coef, m.Coef);
-        for (const auto &[f, q] : m.Factors) Factors[f] -= q;
+        for (const auto &[f, q] : m.Factors) Raise(f, -q);
         Cleanup();
     }
 
     // Require every divisor factor with at least its exponent and matching sign.
     bool HasDivisor(const MTerm &n) const {
         if (n.Factors.empty()) return SameMagnitude(*Sigs, Coef, n.Coef);
-        for (const auto &[f, v] : n.Factors) {
-            const auto it = Factors.find(f);
-            if (it == Factors.end()) return false;
-            const int u = it->second;
-            if (!(v == 0 || u / v > 0)) return false;
-        }
-        return true;
+        return std::ranges::all_of(n.Factors, [&](const auto &factor) { return Exponent(factor.first) / factor.second > 0; });
     }
 
     static MTerm Gcd(const MTerm &a, const MTerm &b) {
@@ -102,11 +106,9 @@ struct MTerm {
         MTerm r(s, 1);
         if (SameMagnitude(s, a.Coef, b.Coef)) r.Coef = a.Coef;
         for (const auto &[f, v1] : a.Factors) {
-            const auto it = b.Factors.find(f);
-            if (it == b.Factors.end()) continue;
-            const int v2 = it->second;
+            const int v2 = b.Exponent(f);
             const int c = v1 > 0 && v2 > 0 ? std::min(v1, v2) : v1 < 0 && v2 < 0 ? std::max(v1, v2) : 0;
-            if (c != 0) r.Factors[f] = c;
+            if (c != 0) r.Factors.emplace_back(f, c);
         }
         return r;
     }
@@ -124,7 +126,7 @@ struct MTerm {
         for (int order = 0; order < 4; ++order) {
             a[order] = b[order] = NoSig;
             for (const auto &[f, q] : Factors) {
-                if (q == 0 || std::min(Order(s, f), 3) != order) continue;
+                if (q == 0 || std::min(s.Order(f), 3) != order) continue;
                 if (q > 0) MulLeft(s, a[order], PowTerm(s, f, q));
                 else MulLeft(s, b[order], PowTerm(s, f, -q));
             }
@@ -156,9 +158,9 @@ struct MTerm {
             Scale(Sigs->Child(t, 0), sign);
             Scale(Sigs->Child(t, 1), -sign);
         } else if (IsPow(*Sigs, t, x, n)) {
-            Factors[x] += sign * n;
+            Raise(x, sign * n);
         } else {
-            Factors[t] += sign;
+            Raise(t, sign);
         }
     }
 
@@ -183,34 +185,17 @@ SigId SimplifyingAdd(Signals &s, SigId x, SigId y) {
     return x <= y ? Add(s, x, y) : Add(s, y, x);
 }
 
-void AddSigned(Signals &s, bool p1, SigId v1, bool p2, SigId v2, bool &p3, SigId &v3) {
-    if (IsZeroNum(s, v1)) {
-        p3 = p2;
-        v3 = v2;
-        return;
-    }
-    if (IsZeroNum(s, v2)) {
-        p3 = p1;
-        v3 = v1;
-        return;
-    }
-    if (p1 && p2) {
-        p3 = true;
-        v3 = Add(s, v1, v2);
-        return;
-    }
-    if (p1) {
-        p3 = true;
-        v3 = Sub(s, v1, v2);
-        return;
-    }
-    if (p2) {
-        p3 = true;
-        v3 = Sub(s, v2, v1);
-        return;
-    }
-    p3 = false;
-    v3 = Add(s, v1, v2);
+// A value and whether it is added or subtracted.
+struct Signed {
+    bool Positive;
+    SigId Value;
+};
+
+Signed AddSigned(Signals &s, Signed a, Signed b) {
+    if (IsZeroNum(s, a.Value)) return b;
+    if (IsZeroNum(s, b.Value)) return a;
+    if (a.Positive == b.Positive) return {a.Positive, Add(s, a.Value, b.Value)};
+    return {true, a.Positive ? Sub(s, a.Value, b.Value) : Sub(s, b.Value, a.Value)};
 }
 
 struct ATerm {
@@ -232,30 +217,38 @@ struct ATerm {
     }
 
     void Combine(const MTerm &m, bool sub) {
-        const SigId sig = m.Tree(true);
-        const auto it = Terms.find(sig);
-        if (it != Terms.end()) {
-            it->second.Combine(m, sub);
-        } else if (sub) {
-            MTerm neg = m;
-            neg.MulBy(MTerm(*Sigs, -1));
-            Terms.emplace(sig, neg);
-        } else {
-            Terms.emplace(sig, m);
-        }
+        const auto [it, added] = Terms.try_emplace(m.Tree(true), m);
+        if (!added) it->second.Combine(m, sub);
+        else if (sub) it->second.Negate();
     }
 
+    // Only terms that share a factor or a coefficient have a divisor, so compare those pairs, in term order.
     MTerm GreatestDivisor() const {
+        std::vector<const MTerm *> terms;
+        std::vector<std::pair<uint64_t, uint32_t>> uses; // factors and coefficients, with the terms that have them
+        for (const auto &[sig, t] : Terms) {
+            const auto at = uint32_t(terms.size());
+            terms.push_back(&t);
+            for (const auto &[f, q] : t.Factors) uses.emplace_back(f, at);
+            // A coefficient whose bits equal a factor's id only adds a pair to compare.
+            if (IsNum(*Sigs, t.Coef) && !IsOneNum(*Sigs, t.Coef) && !IsMinusOne(*Sigs, t.Coef)) uses.emplace_back(BitsOf(std::fabs(NumOf(*Sigs, t.Coef))), at);
+        }
+        std::ranges::sort(uses);
+        std::vector<std::pair<uint32_t, uint32_t>> pairs;
+        for (size_t i = 0; i < uses.size(); ++i)
+            for (size_t j = i + 1; j < uses.size() && uses[j].first == uses[i].first; ++j) pairs.emplace_back(uses[i].second, uses[j].second);
+        std::ranges::sort(pairs);
+        pairs.erase(std::ranges::unique(pairs).begin(), pairs.end());
+
         int best = 0;
         MTerm r(*Sigs, 1);
-        for (auto p1 = Terms.begin(); p1 != Terms.end(); ++p1)
-            for (auto p2 = std::next(p1); p2 != Terms.end(); ++p2) {
-                const MTerm g = MTerm::Gcd(p1->second, p2->second);
-                if (const int c = g.Complexity(); c > best) {
-                    best = c;
-                    r = g;
-                }
+        for (const auto &[a, b] : pairs) {
+            MTerm g = MTerm::Gcd(*terms[a], *terms[b]);
+            if (const int c = g.Complexity(); c > best) {
+                best = c;
+                r = std::move(g);
             }
+        }
         return r;
     }
 
@@ -283,23 +276,18 @@ struct ATerm {
         for (const auto &[sig, m] : Terms) {
             if (m.IsNegative()) {
                 const SigId t = m.Tree(false, true);
-                n[Order(s, t)] = SimplifyingAdd(s, n[Order(s, t)], t);
+                n[s.Order(t)] = SimplifyingAdd(s, n[s.Order(t)], t);
             } else {
                 const SigId t = m.Tree();
-                p[Order(s, t)] = SimplifyingAdd(s, p[Order(s, t)], t);
+                p[s.Order(t)] = SimplifyingAdd(s, p[s.Order(t)], t);
             }
         }
 
-        SigId sum = SubNums(s, p[0], n[0]);
-        bool positive = true;
-        for (int order = 3; order > 0; --order) {
-            AddSigned(s, false, n[order], positive, sum, positive, sum);
-            AddSigned(s, true, p[order], positive, sum, positive, sum);
-        }
+        Signed sum{true, SubNums(s, p[0], n[0])};
+        for (int order = 3; order > 0; --order) sum = AddSigned(s, {true, p[order]}, AddSigned(s, {false, n[order]}, sum));
         // Terms reading recursive state are added last, as the right operand.
-        AddSigned(s, positive, sum, false, n[4], positive, sum);
-        AddSigned(s, positive, sum, true, p[4], positive, sum);
-        return positive ? sum : Mul(s, s.MakeInt(-1), sum);
+        sum = AddSigned(s, AddSigned(s, sum, {false, n[4]}), {true, p[4]});
+        return sum.Positive ? sum.Value : Mul(s, s.MakeInt(-1), sum.Value);
     }
 };
 

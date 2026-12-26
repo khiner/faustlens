@@ -1,5 +1,7 @@
 #include "signal/Interval.h"
 
+#include "Arena.h"
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -29,15 +31,7 @@ std::pair<double, int> NearZero(const Interval &x) {
 // Define infinity times zero as zero for interval arithmetic.
 double SpecialMult(double a, double b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
 
-// Handle infinity and NaN explicitly to avoid undefined casts.
-int ToInt(double v) {
-    if (std::isnan(v)) return 0;
-    if (v >= double(INT_MAX)) return INT_MAX;
-    if (v <= double(INT_MIN)) return INT_MIN;
-    return int(v);
-}
-
-// Convert as ARM64 does, where the reference's unchecked casts give 0 for NaN and saturate otherwise.
+// The reference's unchecked casts behave as ToInt on ARM64.
 // A zero difference therefore yields INT_MIN, which selects the analytic fallback.
 int ExactPrecisionUnary(double (*f)(double), long double x, long double u) { return ToInt(std::floor(std::log2(std::abs(f(double(x + u)) - f(double(x)))))); }
 
@@ -50,12 +44,6 @@ int Precision(double (*f)(double), long double x, long double u, int fallback) {
 int WrapAdd(int a, int b) { return int(uint32_t(a) + uint32_t(b)); }
 
 int Twice(int a) { return WrapAdd(a, a); }
-
-// An integer result whose real range crosses either end of the int32 range can wrap to any int32 value.
-bool CrossesIntRange(double lo, double hi) {
-    constexpr double Min = double(INT_MIN), Max = double(INT_MAX);
-    return (lo <= Min - 1 && hi >= Min) || (lo <= Max && hi >= Max + 1);
-}
 
 int Taylor(double v) { return ToInt(std::floor(v)); }
 
@@ -328,7 +316,6 @@ Interval Singleton(double x) {
 namespace ivl {
 
 Interval IntNum(int64_t x) { return {double(x), double(x), 0}; }
-Interval RealNum(double x) { return Singleton(x); }
 
 Interval Slider(const Interval &lo, const Interval &hi, const Interval &step) {
     if (lo.IsEmpty() || hi.IsEmpty() || step.IsEmpty()) return Interval::Empty();
@@ -343,30 +330,6 @@ Interval IntCast(const Interval &x) {
     return {double(SaturatedIntCast(x.Lo)), double(SaturatedIntCast(x.Hi)), 0};
 }
 
-Interval FloatCast(const Interval &x) { return {x.Lo, x.Hi, std::min(x.Lsb, -1)}; }
-
-// Check wrapping when both operands have integer resolution.
-Interval Add(const Interval &x, const Interval &y) {
-    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
-    const int lsb = std::min(x.Lsb, y.Lsb);
-    if (x.Lsb >= 0 && y.Lsb >= 0) {
-        if (CrossesIntRange(x.Lo + y.Lo, x.Hi + y.Hi)) return {double(INT_MIN), double(INT_MAX), lsb};
-        return {double(WrapAdd(ToInt(x.Lo), ToInt(y.Lo))), double(WrapAdd(ToInt(x.Hi), ToInt(y.Hi))), lsb};
-    }
-    return {x.Lo + y.Lo, x.Hi + y.Hi, lsb};
-}
-
-Interval Sub(const Interval &x, const Interval &y) {
-    if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
-    const int lsb = std::min(x.Lsb, y.Lsb);
-    const double lo = x.Lo - y.Hi, hi = x.Hi - y.Lo;
-    if (x.Lsb >= 0 && y.Lsb >= 0) {
-        if (CrossesIntRange(lo, hi)) return {double(INT_MIN), double(INT_MAX), lsb};
-        return {double(WrapAdd(ToInt(x.Lo), -ToInt(y.Hi))), double(WrapAdd(ToInt(x.Hi), -ToInt(y.Lo))), lsb};
-    }
-    return {lo, hi, lsb};
-}
-
 Interval Mul(const Interval &x, const Interval &y) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
     const double a = SpecialMult(x.Lo, y.Lo), b = SpecialMult(x.Lo, y.Hi);
@@ -376,7 +339,7 @@ Interval Mul(const Interval &x, const Interval &y) {
     return {std::min({a, b, c, d}), std::max({a, b, c, d}), WrapAdd(x.Lsb, y.Lsb)};
 }
 
-Interval Inv(const Interval &x) {
+static Interval Inv(const Interval &x) {
     if (x.IsEmpty()) return Interval::Empty();
     const int sign = SignMaxValAbs(x);
     double v = MaxValAbs(x);
@@ -389,14 +352,6 @@ Interval Inv(const Interval &x) {
 }
 
 Interval Div(const Interval &x, const Interval &y) { return Mul(x, Inv(y)); }
-Interval Neg(const Interval &x) {
-    if (x.IsEmpty()) return Interval::Empty();
-    if (x.Lsb >= 0) {
-        if (CrossesIntRange(-x.Hi, -x.Lo)) return {double(INT_MIN), double(INT_MAX), x.Lsb};
-        return {double(WrapAdd(0, -ToInt(x.Hi))), double(WrapAdd(0, -ToInt(x.Lo))), x.Lsb};
-    }
-    return {-x.Hi, -x.Lo, x.Lsb};
-}
 
 Interval Mod(const Interval &x, const Interval &y) {
     if (x.IsEmpty() || y.IsEmpty()) return Interval::Empty();
@@ -505,7 +460,6 @@ Interval Max(const Interval &x, const Interval &y) {
 Interval Floor(const Interval &x) { return Rounded(std::floor, x, -1); }
 Interval Ceil(const Interval &x) { return Rounded(std::ceil, x, -1); }
 Interval Rint(const Interval &x) { return Rounded(std::rint, x, std::max(0, x.Lsb)); }
-Interval Round(const Interval &x) { return Rounded(std::round, x, std::max(0, x.Lsb)); }
 
 Interval Sqrt(const Interval &x) {
     const Interval i = Intersection(Interval{0, Inf, 0}, x);

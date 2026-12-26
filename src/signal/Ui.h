@@ -26,14 +26,14 @@ struct UiNode {
     double Init = 0, Min = 0, Max = 0, Step = 0;
     uint32_t WidgetLabel = 0;
     std::vector<UiNode> Children;
+
+    bool operator==(const UiNode &) const = default;
 };
 
-// Visit leaves in emission order and return false if the visitor stops.
-template<class Visit> bool ForEachWidget(const UiNode &n, Visit visit) {
-    if (!n.IsGroup) return visit(n);
-    for (const UiNode &c : n.Children)
-        if (!ForEachWidget(c, visit)) return false;
-    return true;
+// Visit leaves in emission order.
+template<class Visit> void ForEachWidget(const UiNode &n, Visit visit) {
+    if (!n.IsGroup) visit(n);
+    for (const UiNode &c : n.Children) ForEachWidget(c, visit);
 }
 
 // Sort group contents by raw label and retain the compiled widget count per path.

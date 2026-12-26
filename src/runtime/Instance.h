@@ -5,9 +5,14 @@
 #include "runtime/Soundfile.h"
 #include "signal/Ui.h"
 
+#include <atomic>
 #include <memory>
 
 namespace faustlens {
+
+// The UI and audio threads share controls and bargraphs through relaxed atomics.
+inline double ReadUi(const Scalar &s) { return std::atomic_ref<double>(const_cast<double &>(s.D)).load(std::memory_order_relaxed); }
+inline void WriteUi(Scalar &s, double value) { std::atomic_ref<double>(s.D).store(value, std::memory_order_relaxed); }
 
 struct Instance {
 private:

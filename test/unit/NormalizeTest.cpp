@@ -23,7 +23,7 @@ struct Compiled : Program {
 
     explicit Compiled(const std::string &body) : Program("/normalize.dsp", "process = " + body + ";") {
         REQUIRE(Ok);
-        Iv = InferIntervals(Sigs);
+        Iv = Types.Intervals(Outs);
     }
 
     Interval Bounds(size_t output = 0) const { return Iv[Outs[output]]; }
@@ -104,7 +104,7 @@ TEST_CASE("a table index keeps its guard when a float feeds it") {
 
 TEST_CASE("normalizing a guarded table index again changes nothing") {
     Compiled p("rdtable(waveform{10,20,30,40}, int(min(3, max(0, _))))");
-    CHECK(Normalize(p.Sigs, p.Outs, true) == p.Outs);
+    CHECK(Normalize(p.Sigs, p.Types, p.Outs, true) == p.Outs);
 }
 
 TEST_CASE("recursive groups follow the real recursion structure") {
@@ -131,7 +131,7 @@ TEST_CASE("a value with one possible outcome becomes a constant before lowering"
     // The normalized graph contains the control, as the reference dumps do.
     CHECK(p.Count(SigKind::HSlider) == 2);
     CHECK(p.Count(SigKind::HSlider, p.Lowered()) == 1);
-    const UiNode ui = p.Ui("p");
+    const UiNode ui = p.Ui();
     CHECK(Widget(ui, "a") == nullptr);
     CHECK(Widget(ui, "b") != nullptr);
     // Roots without a single-valued node are returned unchanged.
@@ -141,7 +141,7 @@ TEST_CASE("a value with one possible outcome becomes a constant before lowering"
 
 TEST_CASE("constant propagation keeps a bargraph that an attach displays") {
     Compiled p("attach(hslider(\"a\", 2, 2, 2, 1), _ : hbargraph(\"m\", 0, 1))");
-    const UiNode ui = p.Ui("p");
+    const UiNode ui = p.Ui();
     CHECK(Widget(ui, "m") != nullptr);
     CHECK(Widget(ui, "a") == nullptr);
     CHECK(p.Count(SigKind::HBargraph, p.Lowered()) == 1);

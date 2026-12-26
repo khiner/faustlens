@@ -67,8 +67,6 @@ struct Arity {
     bool Known = false;
 };
 
-using BoxNode = ArenaNode;
-
 struct Bounds {
     double Init = 0, Min = 0, Max = 0, Step = 0;
 };
@@ -92,7 +90,10 @@ struct PMState {
 };
 
 struct Boxes : Arena<Boxes, BoxKind, BoxId> {
-    std::vector<Arity> Arities; // parallel to `Nodes`
+    std::vector<Arity> Arities; // by id
+    // The expression that first evaluated to each box. Equal boxes stay shared.
+    std::vector<ValueId> Origins;
+    ValueId OriginNow = NoTerm;
 
     std::vector<Bounds> Bounds;
     std::vector<RouteTable> Routes;
@@ -101,14 +102,27 @@ struct Boxes : Arena<Boxes, BoxKind, BoxId> {
     std::vector<PMState> PmStates;
 
     uint32_t NextSlot = 0;
-    BoxId Wire = NoBox;
+    BoxId Wire, Error;
 
     Boxes();
 
-    using Arena::Make;
+    // An Error child, or a composition whose arities do not fit, gives Error.
     BoxId Make(BoxKind, uint8_t form, uint32_t payload, uint32_t aux, std::span<const BoxId> children);
+    BoxId Make(BoxKind k, uint8_t form, uint32_t payload, uint32_t aux, std::initializer_list<BoxId> children) {
+        return Make(k, form, payload, aux, std::span<const BoxId>(children.begin(), children.size()));
+    }
+    BoxId Make(BoxKind k, std::span<const BoxId> children) { return Make(k, 0, 0, 0, children); }
+    BoxId Make(BoxKind k, std::initializer_list<BoxId> children) { return Make(k, 0, 0, 0, children); }
+    BoxId Rebuild(BoxId b, std::span<const BoxId> children) {
+        const Node n = Get(b); // Copy before Make can reallocate.
+        return Make(BoxKind(n.Kind), n.Form, n.Payload, n.Aux, children);
+    }
+    BoxId Rebuild(BoxId b, std::initializer_list<BoxId> children) { return Rebuild(b, std::span<const BoxId>(children.begin(), children.size())); }
+    void Added(BoxId);
     BoxId MakePrim(Prim p) { return MakeLeaf(BoxKind::Prim, uint32_t(p)); }
 
+    bool IsError(BoxId b) const { return b == Error; }
+    ValueId OriginOf(BoxId b) const { return Origins[b]; }
     const Arity &ArityOf(BoxId b) const { return Arities[b]; }
     // Check before Make to attribute arity failures to a source term.
     bool Composable(BoxKind, BoxId a, BoxId b) const;

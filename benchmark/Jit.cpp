@@ -3,15 +3,9 @@
 
 #include <cfenv>
 #include <cstdlib>
-#include <fstream>
 #include <iomanip>
-#include <iostream>
-#include <iterator>
 #include <memory>
 #include <optional>
-#include <stdexcept>
-#include <string>
-#include <sys/resource.h>
 
 #ifdef BENCH_LLVM
 #define FAUSTFLOAT double
@@ -19,8 +13,8 @@
 #include "faust/gui/MapUI.h"
 #else
 #include "Instance.h"
-#include "query/Query.h"
 #include "runtime/Native.h"
+#include "signal/Graph.h"
 #endif
 
 namespace {
@@ -69,13 +63,11 @@ Factory Compile(const std::string &name, const std::string &source, bool) {
     const std::string path = std::string(BENCH_SOURCE_DIR) + "/" + name + ".dsp";
     Session session;
     session.SetBuffer(path, source);
-    Signals signals;
-    Graph graph(session, path, signals);
+    const Graph graph(session, path);
     if (!graph.Ok) throw std::runtime_error("FaustLens lowering failed");
-    const auto emit = [&](Plan plan) { return arm64::Program::Compile(std::move(plan), graph.Ui(RootLabel(session.Metadata))); };
+    const auto emit = [&](Plan plan) { return arm64::Program::Compile(std::move(plan), graph.Ui()); };
     auto code = graph.Lower().and_then(emit).and_then([](auto program) { return NativeCode::Publish(std::move(program)); });
-    if (!code) throw std::runtime_error(code.error());
-    return std::move(*code);
+    return Require(std::move(code));
 }
 
 void CheckEmptyCache() {}
@@ -102,9 +94,7 @@ int main(int argc, char **argv) {
         if (backend != "native") throw std::runtime_error("expected native backend");
 #endif
         const bool vector = backend == "llvm-vector";
-        std::ifstream file(std::string(BENCH_SOURCE_DIR) + "/" + name + ".dsp");
-        if (!file) throw std::runtime_error("cannot read DSP source");
-        const std::string source{std::istreambuf_iterator<char>(file), {}};
+        const std::string source = ReadSource(std::string(BENCH_SOURCE_DIR) + "/" + name + ".dsp");
         std::optional<Factory> factory;
         std::vector<double> compilation, creation, initialization, cached;
         double first = 0;
@@ -159,8 +149,6 @@ int main(int argc, char **argv) {
         __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
         __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr | (1ull << 24)));
         const Rendering rendering = Render(candidate, block);
-        rusage usage{};
-        getrusage(RUSAGE_SELF, &usage);
         std::cout << std::setprecision(17) << "{\"case\":" << std::quoted(name) << ",\"backend\":" << std::quoted(backend) << ",\"block\":" << block
                   << ",\"compile_first_ms\":" << first << ",\"compile_p50_ms\":" << Quantile(compilation, 0.5)
                   << ",\"compile_p95_ms\":" << Quantile(compilation, 0.95) << ",\"create_p50_ms\":" << Quantile(creation, 0.5)
@@ -171,7 +159,7 @@ int main(int argc, char **argv) {
                   << ",\"render_p50_ns_per_frame\":" << Quantile(rendering.NsPerFrame, 0.5)
                   << ",\"render_p95_ns_per_frame\":" << Quantile(rendering.NsPerFrame, 0.95) << ",\"max_error\":" << accuracy.Max
                   << ",\"rms_error\":" << accuracy.Rms() << ",\"reference_peak\":" << accuracy.Peak << ",\"nonfinite\":" << accuracy.Nonfinite
-                  << ",\"process_peak_rss_bytes\":" << usage.ru_maxrss << ",\"checksum\":" << rendering.Checksum;
+                  << ",\"process_peak_rss_bytes\":" << PeakRss() << ",\"checksum\":" << rendering.Checksum;
 #ifdef BENCH_LLVM
         std::cout << ",\"faust_version\":" << std::quoted(getCLibFaustVersion()) << ",\"target\":" << std::quoted(getDSPMachineTarget())
                   << ",\"options\":" << std::quoted((*factory)->getCompileOptions());

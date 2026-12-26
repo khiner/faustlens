@@ -39,12 +39,6 @@ std::expected<int32_t, std::string> EdgeDelay(const Signals &s, SigId parent, ui
 
 } // namespace
 
-std::vector<Band> AssignBands(std::span<const Variability> var) {
-    std::vector<Band> out(var.size(), Band::Init);
-    for (size_t i = 0; i < var.size(); ++i) out[i] = var[i] == Variability::Konst ? Band::Init : var[i] == Variability::Block ? Band::Control : Band::Sample;
-    return out;
-}
-
 std::expected<std::vector<int32_t>, std::string> MaxDelays(const Signals &s, std::span<const Interval> iv, std::span<const SigId> roots) {
     std::vector<int32_t> out(s.Size(), 0);
     // Measure per-edge delays independently of traversal order and report the first failure after the walk.
@@ -66,29 +60,11 @@ std::expected<std::vector<int32_t>, std::string> MaxDelays(const Signals &s, std
     return out;
 }
 
-std::vector<DelayLine> DelayLines(const Signals &s, std::span<const int32_t> max_delay, std::span<const Nature> nat, std::span<const SigId> roots) {
-    std::vector<DelayLine> out;
-    std::vector<SigId> live;
-    Reachable(s, roots, [&](SigId id) {
-        live.push_back(id);
-        return s.KindOf(id) != SigKind::Gen;
-    });
-    std::ranges::sort(live);
-
-    for (const SigId id : live) {
-        const DelayLine l = LineFor(s, id, max_delay[id], nat[id]);
-        if (l.Extent > 0) out.push_back(l);
-    }
-    return out;
-}
-
-DelayLine LineFor(const Signals &s, SigId id, int32_t max_delay, Nature nature) {
+DelayLine LineFor(const Signals &s, SigId id, int32_t max_delay) {
     DelayLine l;
     if (max_delay <= 0) return l;
     // Prefix uses its scalar state field for the previous sample.
     if (s.KindOf(id) == SigKind::Prefix && max_delay == 1) return l;
-    l.Sig = id;
-    l.Nature = nature;
     l.MaxDelay = max_delay;
     l.Ring = max_delay >= MaxCopyDelay;
     l.Extent = l.Ring ? Pow2Limit(max_delay + 1) : uint32_t(max_delay + 1);

@@ -6,15 +6,14 @@
 
 #include "controlTools.h"
 
-<<includeIntrinsic>>
+<< includeIntrinsic >>
 
-<<includeclass>>
+    << includeclass >>
 
-// Print nbsamples frames: an impulse and pressed buttons in the first block, then silence and released buttons.
-// A frame with a NaN or an infinity ends the section and is not printed.
-static void run(int& linenum, int nbsamples, bool random)
-{
-    dsp* DSP = new mydsp();
+    // Print nbsamples frames: an impulse and pressed buttons in the first block, then silence and released buttons.
+    // A frame with a NaN or an infinity ends the section and is not printed.
+    static void run(int &linenum, int nbsamples, bool random) {
+    dsp *DSP = new mydsp();
     FUI ui;
     DSP->buildUserInterface(&ui);
     DSP->buildUserInterface(sound_ui);
@@ -54,10 +53,9 @@ static void run(int& linenum, int nbsamples, bool random)
     delete DSP;
 }
 
-int main()
-{
+int main() {
     const int nbsamples = 30000;
-    dsp* DSP = new mydsp();
+    dsp *DSP = new mydsp();
     printHeader(DSP, nbsamples);
     delete DSP;
 

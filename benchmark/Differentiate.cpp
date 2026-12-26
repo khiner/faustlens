@@ -1,39 +1,18 @@
 #include "signal/Differentiate.h"
 #include "Bench.h"
 #include "Instance.h"
-#include "query/Query.h"
 #include "runtime/Native.h"
+#include "signal/Graph.h"
 
 #include <array>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
-#include <iostream>
 #include <set>
-#include <sys/resource.h>
 
 using namespace faustlens;
 
 namespace {
-template<class Range, class Write> void Array(const Range &values, Write write) {
-    std::cout << '[';
-    bool first = true;
-    for (const auto &value : values) {
-        if (!first) std::cout << ',';
-        first = false;
-        write(value);
-    }
-    std::cout << ']';
-}
-
 std::shared_ptr<const NativeCode> Compile(Graph &graph) {
-    auto plan = graph.Lower();
-    if (!plan) throw std::runtime_error(plan.error());
-    auto program = arm64::Program::Compile(std::move(*plan), graph.Ui("benchmark"));
-    if (!program) throw std::runtime_error(program.error());
-    auto code = NativeCode::Publish(*program);
-    if (!code) throw std::runtime_error(code.error());
-    return *code;
+    return Require(NativeCode::Publish(Require(arm64::Program::Compile(Require(graph.Lower()), graph.Ui()))));
 }
 
 size_t CheckPrimal(const std::shared_ptr<const NativeCode> &plain, const std::shared_ptr<const NativeCode> &augmented) {
@@ -66,14 +45,13 @@ int main(int argc, char **argv) {
         const auto path = std::filesystem::canonical(argv[1]);
         const std::string mode = argv[2];
         if (mode != "plain" && mode != "columns" && mode != "jvp") throw std::runtime_error("invalid mode");
-        std::ifstream file(path);
-        const std::string source{std::istreambuf_iterator<char>(file), {}};
+        const std::string source = ReadSource(path);
         const auto start = Clock::now();
         Session session;
         session.AddSearchPath(path.parent_path());
         session.SetBuffer(path.string(), source);
-        Signals signals;
-        Graph graph(session, path.string(), signals);
+        Graph graph(session, path.string());
+        Signals &signals = graph.Sigs;
         if (!graph.Ok) throw std::runtime_error("source compilation failed");
         const double frontend = Ms(start);
         const auto originalRoots = graph.Outs;
@@ -143,7 +121,7 @@ int main(int argc, char **argv) {
                   << ",\"lower_emit_publish_ms\":" << lowerCompile << ",\"compile_ms\":" << totalCompile << ",\"create_ms\":" << creation
                   << ",\"init_ms\":" << initialization << ",\"allocated_tangent_nodes\":" << derivative.AllocatedNodes
                   << ",\"tangent_reachable_nodes\":" << reachable << ",\"arena_nodes\":" << signals.Size()
-                  << ",\"arena_node_storage_bytes\":" << signals.Nodes.capacity() * sizeof(SigNode)
+                  << ",\"arena_node_storage_bytes\":" << signals.Nodes.capacity() * sizeof(Node)
                   << ",\"arena_child_storage_bytes\":" << signals.ChildPool.capacity() * sizeof(SigId) << ",\"code_bytes\":" << code->CodeBytes()
                   << ",\"state_bytes\":" << dsp->State.size() * sizeof(Scalar) << ",\"persistent_bytes\":" << dsp->Values.size() * sizeof(Scalar)
                   << ",\"scratch_bytes\":" << code->Program().Plan.Regs * sizeof(Scalar) << ",\"instructions_by_band\":";
@@ -153,12 +131,10 @@ int main(int argc, char **argv) {
             auto rendering = Render(ref, block, 0.25);
             if (!std::isfinite(rendering.Checksum)) throw std::runtime_error("nonfinite timed rendering");
             std::cout << "{\"block\":" << block << ",\"p50_ns_per_frame\":" << Quantile(rendering.NsPerFrame, 0.5) << ",\"ns_per_frame\":";
-            Array(rendering.NsPerFrame, [](double ns) { std::cout << ns; });
+            Array(rendering.NsPerFrame);
             std::cout << '}';
         });
-        rusage usage{};
-        getrusage(RUSAGE_SELF, &usage);
-        std::cout << ",\"process_peak_rss_bytes\":" << usage.ru_maxrss << "}\n";
+        std::cout << ",\"process_peak_rss_bytes\":" << PeakRss() << "}\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

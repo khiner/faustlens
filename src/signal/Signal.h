@@ -29,9 +29,7 @@ enum class SigKind : uint8_t {
 
     IntCast,
     FloatCast,
-    BitCast,
     Select2, // selector, then the two branches
-    Select3,
 
     WRTbl, // size, generator [, write index, write signal]; optional state tag as for Prefix
     RDTbl, // table, index
@@ -51,18 +49,15 @@ enum class SigKind : uint8_t {
     SoundfileRate, // soundfile, part
     SoundfileBuffer, // soundfile, channel, part, index
 
-    FFun, // payload: name. form: FType. aux: an index into the *box* arena
+    FFun, // payload: name. form: FType. aux: interned argument types, one character each as in Signature
     Attach,
     Control, // x, condition
-    Enable, // x, condition
 
     // Rec stores branch ids; Proj reads branch Payload.
     Rec,
     Proj,
 
     Extended, // form: `Ext`
-
-    Error, // error propagated through the subgraph
 
     Count_
 };
@@ -75,8 +70,11 @@ enum class BinOpCode : uint8_t { Add, Sub, Mul, Div, Rem, LeftShift, RightShift,
 std::string_view BinOpName(BinOpCode);
 
 constexpr bool IsComparison(BinOpCode b) { return b >= BinOpCode::GT && b <= BinOpCode::NE; }
+constexpr bool IsBitwise(BinOpCode b) { return (b >= BinOpCode::LeftShift && b <= BinOpCode::LRightShift) || (b >= BinOpCode::AND && b <= BinOpCode::XOR); }
 
-constexpr bool IsWidget(SigKind k) { return k >= SigKind::Button && k <= SigKind::HBargraph; }
+constexpr bool IsControl(SigKind k) { return k >= SigKind::Button && k <= SigKind::NumEntry; }
+constexpr bool IsBargraph(SigKind k) { return k == SigKind::VBargraph || k == SigKind::HBargraph; }
+constexpr bool IsWidget(SigKind k) { return IsControl(k) || IsBargraph(k); }
 constexpr bool IsLabelled(SigKind k) { return IsWidget(k) || k == SigKind::Soundfile; }
 
 enum class Ext : uint8_t {
@@ -121,30 +119,23 @@ enum class MathBindings { LateBound, Builtin };
 static_assert(uint8_t(Ext::Count_) <= 64);
 
 // Prefix/WRTbl state tags keep histories distinct when transformed values coincide.
-// They affect interning and content/shape hashes without adding runtime dependencies.
-// Origin nodes must remain in the same arena; hashes follow their content.
-using SigNode = ArenaNode;
-
+// They affect interning and content hashes without adding runtime dependencies.
+// The original node must remain in the same arena.
 struct Signals : Arena<Signals, SigKind, SigId> {
     std::vector<std::vector<double>> Waveforms;
-    mutable std::vector<int8_t> Orders;
-    mutable std::vector<uint64_t> Content, Shape;
-    mutable std::vector<uint8_t> HasContent, HasShape;
+    std::vector<uint8_t> Orders; // by id
     StringPool Strings;
     // Division, remainder, fmod and remainder-function nodes built with a constant zero divisor.
     std::vector<SigId> DivisionsByZero;
 
-    Signals();
+    void Added(SigId);
 
-    using Arena::Make;
-    SigId Make(SigKind, uint8_t form, uint32_t payload, uint32_t aux, std::span<const SigId> children);
     // Construct raw nodes; use SimpBinOp for folding.
     SigId MakeBin(BinOpCode op, SigId x, SigId y) { return Make(SigKind::BinOp, uint8_t(op), 0, 0, {x, y}); }
+    SigId MakeProj(SigId group, uint32_t branch) { return Make(SigKind::Proj, 0, branch, 0, {group}); }
     bool IsInt(SigId s) const { return KindOf(s) == SigKind::Int; }
-
-    // Compare content hashes across arenas; ShapeHash excludes numeric payloads.
-    uint64_t ContentHash(SigId) const;
-    uint64_t ShapeHash(SigId) const;
+    // The definition that a projection reads.
+    SigId DefinitionOf(SigId proj) const { return Child(Child(proj, 0), Get(proj).Payload); }
 
     // Reserve a Rec id before constructing projections; CloseRec may return an existing group.
     SigId OpenRec();
@@ -154,28 +145,40 @@ struct Signals : Arena<Signals, SigKind, SigId> {
     const std::vector<double> &WaveformAt(uint32_t i) const { return Waveforms[i]; }
 
     // 0 literal, 1 `fconstant`, 2 control-rate reader, 3 anything reaching a sample, 4 anything reading recursive state.
-    int Order(SigId) const;
+    int Order(SigId id) const { return Orders[id]; }
 
     // Label paths are interned during propagation.
     uint32_t InternStr(std::string_view s) { return Strings.Intern(s); }
     std::string_view Str(uint32_t id) const { return Strings.At(id); }
-
-    // Hash self-references as canonical back edges.
-    uint64_t HashOf(SigKind, uint8_t form, uint32_t payload, uint32_t aux, std::span<const SigId> children, SigId self) const;
 };
 
-// Visit reachable nodes once; returning false prunes traversal at that node.
-template<class Visit> void Reachable(const Signals &s, std::span<const SigId> roots, Visit visit) {
-    std::vector<uint8_t> seen(s.Size(), 0);
-    std::vector<SigId> stack(roots.begin(), roots.end());
+// A set of node ids that clears in constant time, for walks that start often.
+struct IdSet {
+    std::vector<uint32_t> Stamps;
+    uint32_t Now = 1;
+
+    explicit IdSet(size_t size) : Stamps(size, 0) {}
+
+    void Clear() { ++Now; }
+    bool contains(size_t i) const { return Stamps[i] == Now; }
+    // Return whether the id was inserted.
+    bool Insert(size_t i) { return std::exchange(Stamps[i], Now) != Now; }
+};
+
+// Visit the nodes on the stack, and the operands of each node that visit returns true for.
+template<class Visit> void Walk(const Signals &s, std::vector<SigId> &stack, Visit visit) {
     while (!stack.empty()) {
         const SigId id = stack.back();
         stack.pop_back();
-        if (seen[id]) continue;
-        seen[id] = 1;
-        if (!visit(id)) continue;
-        for (const SigId c : s.Children(id)) stack.push_back(c);
+        if (visit(id)) stack.append_range(s.Children(id));
     }
+}
+
+// Visit reachable nodes once; returning false prunes traversal at that node.
+template<class Visit> void Reachable(const Signals &s, std::span<const SigId> roots, Visit visit) {
+    IdSet seen(s.Size());
+    std::vector<SigId> stack(roots.begin(), roots.end());
+    Walk(s, stack, [&](SigId id) { return seen.Insert(id) && visit(id); });
 }
 
 } // namespace faustlens

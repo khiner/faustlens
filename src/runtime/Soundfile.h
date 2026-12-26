@@ -3,6 +3,7 @@
 
 #include "signal/Plan.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,14 @@ struct Soundfile {
     // Alias additional channels as c % owned.size().
     std::vector<const double *> Channel;
     std::array<int32_t, Parts> Length{}, Rate{}, Offset{};
+
+    // Clamp every index, which a program can compute.
+    int32_t LengthOf(uint32_t part) const { return Length[std::min(part, Parts - 1)]; }
+    int32_t RateOf(uint32_t part) const { return Rate[std::min(part, Parts - 1)]; }
+    double At(uint32_t channel, uint32_t part, uint32_t frame) const {
+        const uint32_t at = uint32_t(Offset[std::min(part, Parts - 1)]) + frame;
+        return Channel[std::min(channel, uint32_t(Channel.size()) - 1)][std::min<size_t>(at, Owned[0].size() - 1)];
+    }
 };
 
 struct SoundfileReader {

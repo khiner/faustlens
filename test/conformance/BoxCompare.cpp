@@ -67,8 +67,8 @@ struct Comparer {
     }
 
     bool Compare(BoxId x, BoxId y) {
-        const BoxNode &nx = A.Boxes.Get(x);
-        const BoxNode &ny = B.Boxes.Get(y);
+        const Node &nx = A.Boxes.Get(x);
+        const Node &ny = B.Boxes.Get(y);
         const BoxKind kx = A.Boxes.KindOf(x), ky = B.Boxes.KindOf(y);
         // Compare equivalent composition chains before node kinds.
         if (Chained(kx) || Chained(ky)) return SameChain(x, y);
@@ -190,7 +190,7 @@ std::expected<void, std::string> Isomorphic(const BoxSide &a, BoxId x, const Box
 }
 
 std::string PrintBox(const BoxSide &s, BoxId b, int max_depth) {
-    const BoxNode &n = s.Boxes.Get(b);
+    const Node &n = s.Boxes.Get(b);
     const BoxKind k = s.Boxes.KindOf(b);
     std::string out(BoxKindName(k));
     switch (PayloadOf(k)) {

@@ -37,19 +37,13 @@ Interval Singleton(double);
 namespace ivl {
 
 Interval IntNum(int64_t);
-Interval RealNum(double);
 // Use the lower bound of lo and upper bound of hi.
 Interval Slider(const Interval &lo, const Interval &hi, const Interval &step);
 
 Interval IntCast(const Interval &);
-Interval FloatCast(const Interval &);
 
-Interval Add(const Interval &, const Interval &);
-Interval Sub(const Interval &, const Interval &);
 Interval Mul(const Interval &, const Interval &);
 Interval Div(const Interval &, const Interval &);
-Interval Inv(const Interval &);
-Interval Neg(const Interval &);
 Interval Mod(const Interval &, const Interval &);
 
 Interval Gt(const Interval &, const Interval &);
@@ -72,7 +66,6 @@ Interval Max(const Interval &, const Interval &);
 Interval Floor(const Interval &);
 Interval Ceil(const Interval &);
 Interval Rint(const Interval &);
-Interval Round(const Interval &);
 Interval Sqrt(const Interval &);
 Interval Exp(const Interval &);
 Interval Log(const Interval &);

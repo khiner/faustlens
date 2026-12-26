@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Flat.h"
 #include "box/Box.h"
 #include "box/Label.h"
 #include "signal/Signal.h"
@@ -8,7 +9,6 @@
 
 #include <cstdint>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
@@ -22,6 +22,7 @@ struct UiItem {
     double Init = 0, Min = 0, Max = 0, Step = 0;
     // Widget payload identity survives signal normalization.
     uint32_t Label = 0;
+    ValueId Origin = NoTerm; // the expression that declared it
 };
 
 struct Propagator {
@@ -36,33 +37,38 @@ struct Propagator {
     // Otherwise an unbound slot is an error and every member is output as a projection.
     bool Constants = false;
 
-    // Scope each symbolic slot binding to its body.
-    std::vector<std::pair<BoxId, SigId>> Slots;
-    std::vector<PathSeg> Groups;
+    // Stacks as interned linked frames, so equal stacks have one id. Zero is the empty stack.
+    struct Stacks {
+        struct Frame {
+            uint32_t Parent = 0, Key = 0, Value = 0;
+            bool operator==(const Frame &) const = default;
+        };
+        std::vector<Frame> Frames{{}};
+        HashIndex Index;
+        uint32_t Push(uint32_t parent, uint32_t key, uint32_t value);
+    };
+    // Signals bound to the symbolic slots in scope, and labels and forms of the enclosing groups.
+    Stacks Slots, Paths;
+    uint32_t SlotsNow = 0, PathNow = 0;
+    std::vector<PathSeg> Groups; // the segments of PathNow, outermost first
     std::vector<UiItem> Ui;
 
-    Propagator(const faustlens::Boxes &b, const faustlens::Terms &t, Signals &s, MathBindings math = MathBindings::LateBound) : Boxes(b), Terms(t), Sigs(s), Math(math) {}
+    Propagator(const faustlens::Boxes &b, const faustlens::Terms &t, Signals &s, MathBindings math = MathBindings::LateBound)
+        : Boxes(b), Terms(t), Sigs(s), Math(math) {}
 
     std::vector<SigId> Run(BoxId box, int32_t inputs);
 
-    struct MemoKey {
+    // The outputs of a box for its inputs, slot bindings and group path. Pool holds inputs, then outputs.
+    struct Result {
         BoxId Box = 0;
-        // Intern slot environments by bindings.
-        uint32_t Slots = 0;
-        uint32_t Path = 0;
-        std::vector<SigId> In;
-        bool operator==(const MemoKey &) const = default;
+        uint32_t Slots = 0, Path = 0;
+        uint32_t In = 0, InCount = 0, Out = 0, OutCount = 0;
     };
-    struct MemoHash {
-        size_t operator()(const MemoKey &) const;
-    };
-    std::unordered_map<MemoKey, std::vector<SigId>, MemoHash> Memo;
+    std::vector<Result> Results;
+    std::vector<SigId> Pool;
+    HashIndex Memo;
 
-    std::vector<std::vector<PathSeg>> PathTable;
-    std::vector<std::vector<std::pair<BoxId, SigId>>> SlotTable;
-    uint32_t Widget(StrId label, UiKind, const Bounds *);
-    uint32_t PathId();
-    uint32_t SlotEnvId();
+    uint32_t Widget(BoxId, UiKind, const Bounds & = {});
 
     // Fold literal-only arguments except Select2; apply other rules in Simplify.
     SigId Bin(BinOpCode, SigId, SigId);

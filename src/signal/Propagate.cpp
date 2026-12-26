@@ -2,8 +2,8 @@
 
 #include "signal/Simplify.h"
 
+#include <algorithm>
 #include <format>
-#include <unordered_set>
 #include <utility>
 
 namespace faustlens {
@@ -57,58 +57,34 @@ Ext ExtFor(Prim p) {
 
 } // namespace
 
-size_t Propagator::MemoHash::operator()(const MemoKey &k) const {
-    uint64_t h = Mix(0x9e3779b9ull, k.Box);
-    h = Mix(h, k.Slots);
-    h = Mix(h, k.Path);
-    for (const SigId s : k.In) h = Mix(h, s);
-    return size_t(h);
+uint32_t Propagator::Stacks::Push(uint32_t parent, uint32_t key, uint32_t value) {
+    const Frame frame{parent, key, value};
+    const uint64_t h = Mix(Mix(parent, key), value);
+    if (const uint32_t known = Index.Find(h, [&](uint32_t i) { return Frames[i] == frame; }); known != HashIndex::None) return known;
+    const auto id = uint32_t(Frames.size());
+    Frames.push_back(frame);
+    Index.Insert(h, id);
+    return id;
 }
-
-namespace {
-
-template<typename T> uint32_t InternInto(std::vector<T> &table, const T &v) {
-    for (size_t i = 0; i < table.size(); ++i)
-        if (table[i] == v) return uint32_t(i);
-    table.push_back(v);
-    return uint32_t(table.size() - 1);
-}
-
-} // namespace
-
-uint32_t Propagator::PathId() { return InternInto(PathTable, Groups); }
-uint32_t Propagator::SlotEnvId() { return InternInto(SlotTable, Slots); }
 
 // Resolve label group paths and store interned text innermost first and UI paths outermost first.
-uint32_t Propagator::Widget(StrId label, UiKind kind, const Bounds *b) {
-    UiItem w;
-    w.Path = Groups;
-    for (const PathSeg &seg : LabelToPath(Terms.Str(label))) {
+uint32_t Propagator::Widget(BoxId widget, UiKind kind, const Bounds &bounds) {
+    UiItem w{.Path = Groups, .Kind = kind, .Init = bounds.Init, .Min = bounds.Min, .Max = bounds.Max, .Step = bounds.Step, .Origin = Boxes.OriginOf(widget)};
+    for (const PathSeg &seg : LabelToPath(Terms.Str(Boxes.Get(widget).Payload))) {
         if (seg.Root()) w.Path.clear();
         else if (seg.Parent()) {
             if (!w.Path.empty()) w.Path.pop_back();
         } else w.Path.push_back(seg);
     }
-    w.Kind = kind;
-    if (b != nullptr) {
-        w.Init = b->Init;
-        w.Min = b->Min;
-        w.Max = b->Max;
-        w.Step = b->Step;
-    }
-    std::vector<PathSeg> const printed(w.Path.rbegin(), w.Path.rend());
+    const std::vector<PathSeg> printed(w.Path.rbegin(), w.Path.rend());
     w.Label = Sigs.InternStr(PathText(printed));
     Ui.push_back(std::move(w));
     return Ui.back().Label;
 }
 
 std::vector<SigId> Propagator::Fail(BoxId b, std::string_view why) {
-    Diagnostic d;
-    d.Severity = Severity::Error;
-    d.Code = Code::PropUnsupported;
-    d.Payload = std::format("{}: {}", BoxKindName(Boxes.KindOf(b)), why);
-    Diags.push_back(std::move(d));
-    return {Sigs.Error};
+    Diags.push_back({.Code = Code::PropUnsupported, .Payload = std::format("{}: {}", BoxKindName(Boxes.KindOf(b)), why)});
+    return {Sigs.MakeInt(0)};
 }
 
 SigId Propagator::Bin(BinOpCode b, SigId x, SigId y) {
@@ -136,18 +112,29 @@ std::vector<SigId> Propagator::Run(BoxId box, int32_t inputs) {
 }
 
 std::vector<SigId> Propagator::Propagate(BoxId box, std::vector<SigId> in) {
-    MemoKey key{box, SlotEnvId(), PathId(), in};
-    if (const auto it = Memo.find(key); it != Memo.end()) return it->second;
-    const ValueId saved = Sigs.OriginNow;
-    Sigs.OriginNow = Boxes.OriginOf(box);
+    uint64_t h = Mix(Mix(Mix(0x9e3779b9ull, box), SlotsNow), PathNow);
+    for (const SigId s : in) h = Mix(h, s);
+    const uint32_t known = Memo.Find(h, [&](uint32_t i) {
+        const Result &r = Results[i];
+        return r.Box == box && r.Slots == SlotsNow && r.Path == PathNow && r.InCount == in.size() && std::equal(in.begin(), in.end(), Pool.begin() + r.In);
+    });
+    if (known != HashIndex::None) {
+        const auto out = Pool.begin() + Results[known].Out;
+        return {out, out + Results[known].OutCount};
+    }
+    Result result{box, SlotsNow, PathNow, uint32_t(Pool.size()), uint32_t(in.size())};
+    Pool.insert(Pool.end(), in.begin(), in.end());
     std::vector<SigId> out = Real(box, in);
-    Sigs.OriginNow = saved;
-    Memo.emplace(std::move(key), out);
+    result.Out = uint32_t(Pool.size());
+    result.OutCount = uint32_t(out.size());
+    Pool.insert(Pool.end(), out.begin(), out.end());
+    Memo.Insert(h, uint32_t(Results.size()));
+    Results.push_back(result);
     return out;
 }
 
 std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
-    const BoxNode &n = Boxes.Get(box);
+    const Node &n = Boxes.Get(box);
     const auto kids = Boxes.Children(box);
     const auto one = [&](SigId s) { return std::vector<SigId>{s}; };
 
@@ -168,17 +155,17 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
         case BoxKind::Wire: return in;
 
         case BoxKind::Slot: {
-            for (size_t i = Slots.size(); i-- > 0;)
-                if (Slots[i].first == box) return one(Slots[i].second);
+            for (uint32_t i = SlotsNow; i != 0; i = Slots.Frames[i].Parent)
+                if (Slots.Frames[i].Key == box) return one(Slots.Frames[i].Value);
             if (Constants) return one(Sigs.MakeLeaf(SigKind::Input, 10000 + box));
             return Fail(box, "unbound slot");
         }
 
         case BoxKind::Symbolic: {
-            Slots.emplace_back(kids[0], in[0]);
+            const uint32_t outer = std::exchange(SlotsNow, Slots.Push(SlotsNow, kids[0], in[0]));
             std::vector<SigId> rest(in.begin() + 1, in.end());
             std::vector<SigId> out = Propagate(kids[1], std::move(rest));
-            Slots.pop_back();
+            SlotsNow = outer;
             return out;
         }
 
@@ -225,13 +212,14 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
                         RequiredMath |= uint64_t{1} << uint8_t(op);
                         return one(SimpExtended(Sigs, op, in));
                     }
-            return one(Sigs.Make(SigKind::FFun, uint8_t(signature.Result), Sigs.InternStr(name), n.Aux, in));
+            const std::string args(signature.Args.begin(), signature.Args.end());
+            return one(Sigs.Make(SigKind::FFun, uint8_t(signature.Result), Sigs.InternStr(name), Sigs.InternStr(args), in));
         }
 
         case BoxKind::Button:
         case BoxKind::Checkbox: {
             const bool check = n.Kind == uint8_t(BoxKind::Checkbox);
-            const uint32_t path = Widget(n.Payload, check ? UiKind::Checkbox : UiKind::Button, nullptr);
+            const uint32_t path = Widget(box, check ? UiKind::Checkbox : UiKind::Button);
             return one(Sigs.MakeLeaf(check ? SigKind::Checkbox : SigKind::Button, path));
         }
 
@@ -241,20 +229,20 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             if (n.Form > 2) return Fail(box, "unknown widget");
             static constexpr UiKind UiByForm[] = {UiKind::VSlider, UiKind::HSlider, UiKind::NumEntry};
             const Bounds &b = Boxes.BoundsAt(n.Aux);
-            const uint32_t path = Widget(n.Payload, UiByForm[n.Form], &b);
+            const uint32_t path = Widget(box, UiByForm[n.Form], b);
             return one(Sigs.Make(ByForm[n.Form], 0, path, 0, {Sigs.MakeReal(b.Init), Sigs.MakeReal(b.Min), Sigs.MakeReal(b.Max), Sigs.MakeReal(b.Step)}));
         }
         case BoxKind::Bargraph: {
             const SigKind k = n.Form == 0 ? SigKind::VBargraph : SigKind::HBargraph;
             const Bounds &b = Boxes.BoundsAt(n.Aux);
-            const uint32_t path = Widget(n.Payload, n.Form == 0 ? UiKind::VBargraph : UiKind::HBargraph, &b);
+            const uint32_t path = Widget(box, n.Form == 0 ? UiKind::VBargraph : UiKind::HBargraph, b);
             return one(Sigs.Make(k, 0, path, 0, {Sigs.MakeReal(b.Min), Sigs.MakeReal(b.Max), in[0]}));
         }
 
         // Emit the read clamp here to preserve it in the signal graph.
         case BoxKind::Soundfile: {
             const uint32_t chans = n.Aux;
-            const SigId sf = Sigs.MakeLeaf(SigKind::Soundfile, Widget(n.Payload, UiKind::Soundfile, nullptr), chans);
+            const SigId sf = Sigs.MakeLeaf(SigKind::Soundfile, Widget(box, UiKind::Soundfile), chans);
             const SigId part = in[0];
             const SigId len = Sigs.Make(SigKind::SoundfileLength, {sf, part});
             const SigId rate = Sigs.Make(SigKind::SoundfileRate, {sf, part});
@@ -267,9 +255,11 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
         }
 
         case BoxKind::Group: {
+            const uint32_t outer = std::exchange(PathNow, Paths.Push(PathNow, n.Payload, n.Form));
             Groups.push_back({std::string(Terms.Str(n.Payload)), n.Form, true});
             std::vector<SigId> out = Propagate(kids[0], in);
             Groups.pop_back();
+            PathNow = outer;
             return out;
         }
 
@@ -312,7 +302,7 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             const SigId g = Sigs.OpenRec();
 
             std::vector<SigId> back(static_cast<size_t>(in2));
-            for (int32_t i = 0; i < in2; ++i) back[i] = Delay1(Sigs.Make(SigKind::Proj, 0, uint32_t(i), 0, {g}));
+            for (int32_t i = 0; i < in2; ++i) back[i] = Delay1(Sigs.MakeProj(g, uint32_t(i)));
 
             std::vector<SigId> l1 = Propagate(kids[1], std::move(back));
             l1.insert(l1.end(), in.begin(), in.end());
@@ -322,22 +312,19 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             if (Constants) {
                 for (int32_t p = 0; p < out1; ++p) {
                     bool reads = false;
-                    std::unordered_set<SigId> seen;
+                    FlatSet<SigId> seen;
                     std::vector<SigId> stack{body[p]};
-                    while (!stack.empty() && !reads) {
-                        const SigId id = stack.back();
-                        stack.pop_back();
-                        if (!seen.insert(id).second) continue;
-                        reads = id == g;
-                        for (const SigId c : Sigs.Children(id)) stack.push_back(c);
-                    }
+                    Walk(Sigs, stack, [&](SigId id) {
+                        reads = reads || id == g;
+                        return !reads && seen.Insert(id);
+                    });
                     closed[p] = !reads;
                 }
             }
 
             const SigId group = Sigs.CloseRec(g, body);
             std::vector<SigId> out(static_cast<size_t>(out1));
-            for (int32_t p = 0; p < out1; ++p) out[p] = closed[p] ? body[p] : Delay(Sigs.Make(SigKind::Proj, 0, uint32_t(p), 0, {group}), Sigs.MakeInt(0));
+            for (int32_t p = 0; p < out1; ++p) out[p] = closed[p] ? body[p] : Delay(Sigs.MakeProj(group, uint32_t(p)), Sigs.MakeInt(0));
             return out;
         }
 
@@ -357,8 +344,6 @@ std::vector<SigId> Propagator::Real(BoxId box, std::vector<SigId> &in) {
             }
             return out;
         }
-
-        case BoxKind::Error: return {Sigs.Error};
 
         default: return Fail(box, "not a circuit");
     }

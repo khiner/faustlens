@@ -2,8 +2,12 @@
 
 #include "property/Corpus.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <format>
+#include <optional>
+#include <stdexcept>
 
 namespace faustlens::test {
 namespace {
@@ -18,251 +22,129 @@ constexpr InfixOp Infix[] = {
     {"%", 8},   {"@", 8},  {"+", 7},  {"-", 7},  {">", 5},  {"<", 5},  {"&", 3},  {"^", 2}, {"|", 1},
 };
 
+// Throw a runtime_error at the first thing that does not parse.
 struct Parser {
     std::string_view S;
     size_t At = 0;
 
-    bool ParseLine(SigTerm &out, std::string &why) {
-        SkipSpace();
-        if (!Expr(1, out, why)) return false;
-        SkipSpace();
-        if (!Eat(';')) return Fail(why, "expected `;`");
-        SkipSpace();
-        if (At != S.size()) return Fail(why, "trailing text");
-        return true;
+    static SigTerm Op(std::string_view name, std::vector<SigTerm> args) {
+        return {.Kind = SigTerm::Kind::Op, .Text = std::string(name), .Args = std::move(args)};
+    }
+    // Represent single outputs and letrec bodies as lists too.
+    static SigTerm AsList(SigTerm t) { return t.Kind == SigTerm::Kind::List ? t : SigTerm{.Kind = SigTerm::Kind::List, .Args = {t}}; }
+
+    SigTerm Statement() {
+        SigTerm out = Expr();
+        Expect(';');
+        if (At != S.size()) Fail("trailing text");
+        return out;
     }
 
-    // Represent single-output SIG expressions as lists.
-    bool ParseList(SigTerm &out, std::string &why) {
-        SkipSpace();
-        if (!Peek('(')) return Fail(why, "expected `(`");
-        if (!Group(out, why)) return false;
-        if (out.Kind != SigTerm::Kind::List) {
-            SigTerm inner = std::move(out);
-            out = SigTerm{};
-            out.Kind = SigTerm::Kind::List;
-            out.Args.push_back(std::move(inner));
-        }
-        SkipSpace();
-        if (!Eat(';')) return Fail(why, "expected `;`");
-        return true;
-    }
+    [[noreturn]] void Fail(std::string_view what) const { throw std::runtime_error(std::format("{} at offset {}", what, At)); }
 
-    bool Fail(std::string &why, std::string_view what) const {
-        why = std::format("{} at offset {}", what, At);
-        return false;
-    }
-
-    void SkipSpace() {
-        while (At < S.size() && (S[At] == ' ' || S[At] == '\t')) ++At;
-    }
+    void Space() { At = std::min(S.size(), S.find_first_not_of(" \t", At)); }
     bool Peek(char c) const { return At < S.size() && S[At] == c; }
     bool Eat(char c) {
         if (!Peek(c)) return false;
         ++At;
         return true;
     }
-    bool Starts(std::string_view w) const { return S.compare(At, w.size(), w) == 0; }
-
-    static bool IdentChar(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+    void Expect(char c) {
+        Space();
+        if (!Eat(c)) Fail(std::format("expected `{}`", c));
+    }
+    // Take the text up to this character, and the character.
+    std::string_view Until(char c) {
+        const size_t begin = At, end = S.find(c, At);
+        if (end == std::string_view::npos) Fail(std::format("expected `{}`", c));
+        At = end + 1;
+        return S.substr(begin, end - begin);
+    }
 
     // Match operators longest-first after operands.
     const InfixOp *PeekInfix() const {
-        if (At >= S.size()) return nullptr;
         const InfixOp *best = nullptr;
         for (const InfixOp &op : Infix)
-            if (Starts(op.Name) && (!best || op.Name.size() > best->Name.size())) best = &op;
+            if (S.substr(At).starts_with(op.Name) && (!best || op.Name.size() > best->Name.size())) best = &op;
         return best;
     }
 
-    bool Expr(int min_priority, SigTerm &out, std::string &why) {
-        if (!Postfix(out, why)) return false;
+    SigTerm Expr(int min_priority = 1) {
+        SigTerm out = Primary();
+        while (Eat('\'')) out = Op("'", {out});
         for (;;) {
-            SkipSpace();
+            Space();
             const InfixOp *op = PeekInfix();
-            if (!op || op->Priority < min_priority) return true;
+            if (!op || op->Priority < min_priority) return out;
             At += op->Name.size();
-            SigTerm rhs;
-            if (!Expr(op->Priority + 1, rhs, why)) return false;
-            SigTerm node;
-            node.Kind = SigTerm::Kind::Op;
-            node.Text = std::string(op->Name);
-            node.Args.push_back(std::move(out));
-            node.Args.push_back(std::move(rhs));
-            out = std::move(node);
+            out = Op(op->Name, {out, Expr(op->Priority + 1)});
         }
     }
 
-    bool Postfix(SigTerm &out, std::string &why) {
-        if (!Primary(out, why)) return false;
-        while (Peek('\'')) {
-            ++At;
-            SigTerm node;
-            node.Kind = SigTerm::Kind::Op;
-            node.Text = "'";
-            node.Args.push_back(std::move(out));
-            out = std::move(node);
-        }
-        return true;
-    }
-
-    bool Number(SigTerm &out, std::string &why) {
-        const size_t begin = At;
-        if (Peek('-') || Peek('+')) ++At;
-        bool real = false;
-        while (At < S.size() && S[At] >= '0' && S[At] <= '9') ++At;
-        if (Peek('.')) {
-            real = true;
-            ++At;
-            while (At < S.size() && S[At] >= '0' && S[At] <= '9') ++At;
-        }
-        if (At < S.size() && (S[At] == 'e' || S[At] == 'E')) {
-            real = true;
-            ++At;
-            if (Peek('-') || Peek('+')) ++At;
-            while (At < S.size() && S[At] >= '0' && S[At] <= '9') ++At;
-        }
-        const std::string text(S.substr(begin, At - begin));
-        if (text.empty()) return Fail(why, "expected a number");
+    SigTerm Number() {
+        const char *begin = S.data() + At;
+        char *end = nullptr;
+        const double value = std::strtod(begin, &end);
+        if (end == begin) Fail("expected a number");
+        At += size_t(end - begin);
         // Determine real literals from decimal points or exponents.
-        out = SigTerm{};
-        if (real) {
-            out.Kind = SigTerm::Kind::Real;
-            out.D = std::strtod(text.c_str(), nullptr);
-        } else {
-            out.Kind = SigTerm::Kind::Int;
-            out.I = std::strtoll(text.c_str(), nullptr, 10);
-        }
-        return true;
-    }
-
-    bool Index(int64_t &n, char close, std::string &why) {
-        const size_t begin = At;
-        while (At < S.size() && S[At] >= '0' && S[At] <= '9') ++At;
-        if (At == begin) return Fail(why, "expected an index");
-        n = std::strtoll(std::string(S.substr(begin, At - begin)).c_str(), nullptr, 10);
-        if (close && !Eat(close)) return Fail(why, "expected a closing bracket");
-        return true;
+        if (std::string_view(begin, size_t(end - begin)).find_first_of(".eE") != std::string_view::npos) return {.Kind = SigTerm::Kind::Real, .D = value};
+        return {.Kind = SigTerm::Kind::Int, .I = std::strtoll(begin, nullptr, 10)};
     }
 
     // Read through the closing parenthesis after consuming the opening one.
-    bool CommaList(std::vector<SigTerm> &args, std::string &why) {
-        SkipSpace();
-        if (!Peek(')')) {
-            for (;;) {
-                SigTerm arg;
-                if (!Expr(1, arg, why)) return false;
-                args.push_back(std::move(arg));
-                SkipSpace();
-                if (!Eat(',')) break;
-                SkipSpace();
-            }
-        }
-        return Eat(')') ? true : Fail(why, "expected `)`");
+    std::vector<SigTerm> Operands() {
+        std::vector<SigTerm> out;
+        Space();
+        if (Eat(')')) return out;
+        do out.push_back(Expr());
+        while (Eat(','));
+        Expect(')');
+        return out;
     }
 
-    bool Group(SigTerm &out, std::string &why) {
-        ++At;
-        SigTerm list;
-        list.Kind = SigTerm::Kind::List;
-        if (!CommaList(list.Args, why)) return false;
-        if (list.Args.size() == 1) {
-            out = std::move(list.Args[0]);
-            return true;
-        }
-        out = std::move(list);
-        return true;
+    SigTerm LetRec() {
+        SigTerm var = Primary();
+        if (var.Kind != SigTerm::Kind::RecVar) Fail("expected a `W` variable");
+        Expect('=');
+        SigTerm body = AsList(Expr());
+        Expect(')');
+        return Op("letrec", {var, body});
     }
 
-    bool Call(std::string name, SigTerm &out, std::string &why) {
-        out = SigTerm{};
-        out.Kind = SigTerm::Kind::Op;
-        out.Text = std::move(name);
-        ++At;
-        return CommaList(out.Args, why);
-    }
-
-    // Represent letrec bodies as branch lists, including singleton bodies.
-    bool LetRec(SigTerm &out, std::string &why) {
-        out = SigTerm{};
-        out.Kind = SigTerm::Kind::Op;
-        out.Text = "letrec";
-        ++At;
-        SkipSpace();
-        SigTerm var;
-        if (!Primary(var, why)) return false;
-        if (var.Kind != SigTerm::Kind::RecVar) return Fail(why, "expected a `W` variable");
-        SkipSpace();
-        if (!Eat('=')) return Fail(why, "expected `=`");
-        SkipSpace();
-        SigTerm body;
-        if (!Expr(1, body, why)) return false;
-        if (body.Kind != SigTerm::Kind::List) {
-            SigTerm one;
-            one.Kind = SigTerm::Kind::List;
-            one.Args.push_back(std::move(body));
-            body = std::move(one);
+    SigTerm Primary() {
+        Space();
+        if (Eat('(')) {
+            std::vector<SigTerm> list = Operands();
+            return list.size() == 1 ? list[0] : SigTerm{.Kind = SigTerm::Kind::List, .Args = std::move(list)};
         }
-        SkipSpace();
-        if (!Eat(')')) return Fail(why, "expected `)`");
-        out.Args.push_back(std::move(var));
-        out.Args.push_back(std::move(body));
-        return true;
-    }
+        if (Eat('"')) return {.Kind = SigTerm::Kind::String, .Text = std::string(Until('"'))};
 
-    bool Primary(SigTerm &out, std::string &why) {
-        SkipSpace();
-        if (At >= S.size()) return Fail(why, "expected an operand");
-
-        const char c = S[At];
-        if (c == '(') return Group(out, why);
-        if (c == '"') {
-            const size_t begin = ++At;
-            while (At < S.size() && S[At] != '"') ++At;
-            if (At >= S.size()) return Fail(why, "unterminated label");
-            out = SigTerm{};
-            out.Kind = SigTerm::Kind::String;
-            out.Text = std::string(S.substr(begin, At - begin));
-            ++At;
-            return true;
-        }
-        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.') return Number(out, why);
-
-        if (!IdentChar(c)) return Fail(why, "expected an operand");
+        const auto ident = [](char c) { return std::isalnum(uint8_t(c)) || c == '_'; };
         const size_t begin = At;
-        while (At < S.size() && IdentChar(S[At])) ++At;
-        std::string word(S.substr(begin, At - begin));
+        if (At == S.size() || !ident(S[At]) || std::isdigit(uint8_t(S[At]))) return Number();
+        while (At < S.size() && ident(S[At])) ++At;
+        const std::string_view word = S.substr(begin, At - begin);
 
-        if (word == "waveform" && Peek('{')) {
-            while (At < S.size() && S[At] != '}') ++At;
-            if (!Eat('}')) return Fail(why, "unterminated waveform");
-            out = SigTerm{};
-            out.Kind = SigTerm::Kind::Waveform;
-            return true;
+        if (word == "waveform" && Eat('{')) {
+            Until('}');
+            return {.Kind = SigTerm::Kind::Waveform};
         }
-        if (word == "IN" && Peek('[')) {
-            ++At;
-            out = SigTerm{};
-            out.Kind = SigTerm::Kind::Input;
-            return Index(out.I, ']', why);
+        if (word == "IN" && Eat('[')) {
+            const int64_t channel = Number().I;
+            Expect(']');
+            return {.Kind = SigTerm::Kind::Input, .I = channel};
         }
-        if (word == "letrec" && Peek('(')) return LetRec(out, why);
-        if (Peek('(')) return Call(std::move(word), out, why);
+        if (Eat('(')) return word == "letrec" ? LetRec() : Op(word, Operands());
 
-        out = SigTerm{};
-        if (word.starts_with("ID_") && word.find_first_not_of("0123456789", 3) == std::string::npos && word.size() > 3) {
-            out.Kind = SigTerm::Kind::Id;
-            out.I = std::strtoll(word.c_str() + 3, nullptr, 10);
-            return true;
-        }
-        if (word[0] == 'W' && word.size() > 1 && word.find_first_not_of("0123456789", 1) == std::string::npos) {
-            out.Kind = SigTerm::Kind::RecVar;
-            out.I = std::strtoll(word.c_str() + 1, nullptr, 10);
-            return true;
-        }
-        out.Kind = SigTerm::Kind::Name;
-        out.Text = std::move(word);
-        return true;
+        const auto numbered = [&](std::string_view prefix) -> std::optional<int64_t> {
+            if (!word.starts_with(prefix) || word.size() == prefix.size() || word.find_first_not_of("0123456789", prefix.size()) != std::string_view::npos)
+                return {};
+            return std::strtoll(word.data() + prefix.size(), nullptr, 10);
+        };
+        if (const auto id = numbered("ID_")) return {.Kind = SigTerm::Kind::Id, .I = *id};
+        if (const auto variable = numbered("W")) return {.Kind = SigTerm::Kind::RecVar, .I = *variable};
+        return {.Kind = SigTerm::Kind::Name, .Text = std::string(word)};
     }
 };
 
@@ -270,47 +152,28 @@ struct Parser {
 
 std::expected<SigFile, std::string> ParseSig(std::string_view text) {
     SigFile out;
+    int64_t size = -1;
     std::string why;
-    size_t line_no = 0;
-    const bool lines_ok = ForEachLine(text, [&](std::string_view raw) {
-        ++line_no;
-        const std::string_view line = Trim(raw);
-        if (line.empty()) return true;
-
-        const auto bad = [&](std::string_view what) {
-            why = std::format("line {}: {} in `{}`", line_no, what, line);
-            return false;
-        };
-
-        if (line.starts_with("//")) {
-            const size_t eq = line.find('=');
-            if (eq != std::string_view::npos) {
-                const std::string_view n = Trim(line.substr(eq + 1));
-                out.Size = int32_t(std::strtol(std::string(n).c_str(), nullptr, 10));
-            }
-            return true;
-        }
-
-        const size_t eq = line.find('=');
-        if (eq == std::string_view::npos) return bad("no `=`");
-        const std::string_view lhs = Trim(line.substr(0, eq));
-        Parser p{line.substr(eq + 1)};
-        std::string sub;
-
-        if (lhs == "SIG") {
-            if (!p.ParseList(out.Outputs, sub)) return bad(sub);
-            return true;
-        }
-        if (!lhs.starts_with("ID_")) return bad("left-hand side is neither `ID_n` nor `SIG`");
-        const size_t n = std::strtoull(std::string(lhs.substr(3)).c_str(), nullptr, 10);
-        SigTerm rhs;
-        if (!p.ParseLine(rhs, sub)) return bad(sub);
+    const auto read = [&](std::string_view line) {
+        const size_t eq = std::min(line.size(), line.find('='));
+        const std::string_view name = Trim(line.substr(0, eq));
+        Parser value{line.substr(std::min(line.size(), eq + 1))};
+        if (name == "// Size") size = value.Primary().I;
+        else if (name == "SIG") out.Outputs = Parser::AsList(value.Statement());
         // Require dense ids in dependency order.
-        if (n != out.Defs.size()) return bad(std::format("`ID_{}` out of sequence", n));
-        out.Defs.push_back(std::move(rhs));
-        return true;
+        else if (name == std::format("ID_{}", out.Defs.size())) out.Defs.push_back(value.Statement());
+        else value.Fail("expected `SIG = ` or the next `ID_n = `");
+    };
+    ForEachLine(text, [&](std::string_view raw) {
+        const std::string_view line = Trim(raw);
+        try {
+            if (!line.empty()) read(line);
+        } catch (const std::runtime_error &e) { why = std::format("{} in `{}`", e.what(), line); }
+        return why.empty();
     });
-    if (!lines_ok) return std::unexpected(std::move(why));
+    if (!why.empty()) return std::unexpected(why);
+    // Cross-check the reference node count for omitted nodes.
+    if (size != int64_t(out.Defs.size())) return std::unexpected(std::format("header says {} nodes, read {}", size, out.Defs.size()));
     if (out.Outputs.Kind != SigTerm::Kind::List) return std::unexpected("no `SIG = (...)` line");
     return out;
 }
@@ -327,12 +190,8 @@ std::string PrintSigTerm(const SigTerm &t) {
         case SigTerm::Kind::String: return "\"" + t.Text + "\"";
         case SigTerm::Kind::List:
         case SigTerm::Kind::Op: {
-            std::string out = t.Kind == SigTerm::Kind::List ? "" : t.Text;
-            out += "(";
-            for (size_t i = 0; i < t.Args.size(); ++i) {
-                if (i) out += ", ";
-                out += PrintSigTerm(t.Args[i]);
-            }
+            std::string out = t.Text + "(";
+            for (size_t i = 0; i < t.Args.size(); ++i) out += (i ? ", " : "") + PrintSigTerm(t.Args[i]);
             return out + ")";
         }
     }

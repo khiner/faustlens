@@ -6,8 +6,6 @@
 namespace faustlens {
 namespace {
 
-constexpr uint64_t Seed = 0x51ED270B7C4A1E35ull;
-
 // Keep primitive arities in PrimText order, with a trailing zero for Count_.
 constexpr std::array<uint8_t, size_t(Prim::Count_) + 1> PrimArities = {
     1, 1, 1, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
@@ -55,7 +53,7 @@ std::string_view BoxKindName(BoxKind k) { return Names[size_t(k)]; }
 
 uint8_t PrimArity(Prim p) { return PrimArities[size_t(p)]; }
 
-Boxes::Boxes() : Wire(Make(BoxKind::Wire, 0, 0, 0, {})) { Error = Make(BoxKind::Error, 0, 0, 0, {}); }
+Boxes::Boxes() : Wire(MakeLeaf(BoxKind::Wire)), Error(MakeLeaf(BoxKind::Error)) {}
 
 Arity Boxes::Infer(BoxKind k, uint32_t payload, uint32_t aux, std::span<const BoxId> children) const {
     switch (k) {
@@ -100,24 +98,15 @@ Arity Boxes::Infer(BoxKind k, uint32_t payload, uint32_t aux, std::span<const Bo
 
 BoxId Boxes::Make(BoxKind kind, uint8_t form, uint32_t payload, uint32_t aux, std::span<const BoxId> children) {
     // Propagate Error without adding diagnostics for enclosing compositions.
-    if (Error != NoBox)
-        for (const BoxId c : children)
-            if (c == Error) return Error;
+    if (std::ranges::contains(children, Error)) return Error;
+    if (IsComposition(kind) && !Composable(kind, children[0], children[1])) return Error;
+    return Arena::Make(kind, form, payload, aux, children);
+}
 
-    uint64_t h = Mix(Seed, (uint64_t(kind) << 8) | form);
-    h = Mix(h, payload);
-    h = Mix(h, aux);
-    for (const BoxId c : children) h = Mix(h, Hashes[c]);
-
-    const BoxNode proto{uint8_t(kind), form, payload, aux, 0, 0};
-    if (const BoxId id = Find(h, proto, children); id != NotFound) return id;
-
-    const Arity arity = Infer(kind, payload, aux, children);
-    // Reject mismatched composition arities at construction.
-    if (!arity.Known && IsComposition(kind) && Arities[children[0]].Known && Arities[children[1]].Known) return Error;
-
-    Arities.push_back(arity);
-    return Commit(proto, h, children);
+void Boxes::Added(BoxId b) {
+    const Node &n = Get(b);
+    Arities.push_back(Infer(BoxKind(n.Kind), n.Payload, n.Aux, Children(b)));
+    Origins.push_back(OriginNow);
 }
 
 bool Boxes::Composable(BoxKind k, BoxId a, BoxId b) const {

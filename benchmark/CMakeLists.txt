@@ -64,6 +64,10 @@ add_executable(faustlens_differentiate Differentiate.cpp)
 target_link_libraries(faustlens_differentiate PRIVATE faustlens_native)
 faustlens_sign_jit(faustlens_differentiate)
 
+add_executable(faustlens_daw Daw.cpp)
+target_link_libraries(faustlens_daw PRIVATE faustlens_native faustlens_migrate)
+faustlens_sign_jit(faustlens_daw)
+
 set(FAUSTLENS_LLVM_LIBRARY "" CACHE FILEPATH "Pinned libfaust with LLVM for JIT benchmarks")
 if(FAUSTLENS_LLVM_LIBRARY)
     if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")

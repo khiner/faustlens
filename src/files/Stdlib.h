@@ -13,7 +13,4 @@ struct StdlibEntry {
 
 std::span<const StdlibEntry> EmbeddedStdlib();
 
-// The oracle must use this faustlibraries revision.
-const char *EmbeddedStdlibSha();
-
 } // namespace faustlens

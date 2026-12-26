@@ -1,10 +1,7 @@
 #include "runtime/Interp.h"
-#include "runtime/Math.h"
-
-#include "eval/Fold.h"
+#include "signal/Math.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <type_traits>
 
@@ -16,15 +13,9 @@ constexpr uint8_t OpByte(Op o) { return uint8_t(o); }
 
 constexpr uint8_t IPow = OpByte(Op::Count_);
 
-// Use relaxed atomics for control and bargraph scalars shared with the UI thread.
+// Fields shared with the UI thread.
 constexpr uint8_t LoadUi = OpByte(Op::Count_) + 1;
 constexpr uint8_t StoreUi = OpByte(Op::Count_) + 2;
-
-constexpr std::memory_order Relaxed = std::memory_order_relaxed;
-
-std::atomic_ref<double> UiAt(Scalar &s) { return std::atomic_ref<double>(s.D); }
-
-int32_t Wrap(uint32_t v) { return IntOf(v); }
 
 } // namespace
 
@@ -41,22 +32,17 @@ void Interp::Specialize() {
 
     for (Code &c : Bands)
         for (Instr &i : c.In) {
-            if (Op(i.Op) != Op::Extended || Ext(i.Form) != Ext::Pow || i.ArgCount != 2) continue;
-            const auto k = PowerExponent(def[Plan.Operands[i.Args + 1]]);
-            if (!k) continue;
-            i.Op = IPow;
-            i.Aux = BitsOf(*k);
-            i.ArgCount = 1;
-        }
-
-    for (Code &c : Bands)
-        for (Instr &i : c.In) {
             const Op op = Op(i.Op);
-            if (op != Op::LoadField && op != Op::StoreField) continue;
-            if (i.Imm >= Plan.Fields.size()) continue;
-            const Field &f = Plan.Fields[i.Imm];
-            if (f.Kind != FieldKind::Widget || f.Nature != Nature::Real || f.Extent != 1) continue;
-            i.Op = op == Op::LoadField ? LoadUi : StoreUi;
+            if (op == Op::Extended && Ext(i.Form) == Ext::Pow && i.ArgCount == 2) {
+                const auto k = PowerExponent(def[Plan.Operands[i.Args + 1]]);
+                if (!k) continue;
+                i.Op = IPow;
+                i.Aux = BitsOf(*k);
+                i.ArgCount = 1;
+            } else if ((op == Op::LoadField || op == Op::StoreField) && i.Imm < Plan.Fields.size()) {
+                const Field &f = Plan.Fields[i.Imm];
+                if (f.Kind == FieldKind::Widget && f.Nature == Nature::Real && f.Extent == 1) i.Op = op == Op::LoadField ? LoadUi : StoreUi;
+            }
         }
 }
 
@@ -76,7 +62,6 @@ void Interp::Prepare(Code &c, std::span<const Instr> src) {
                     open.pop_back();
                 }
                 break;
-            case Op::BitCast: Diagnostics.emplace_back("no interpretation for a bitcast"); break;
             default: break;
         }
     }
@@ -153,40 +138,9 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
                     break;
                 }
                 const double x = D(a[0]);
-                const double y = i.ArgCount > 1 ? D(a[1]) : 0.0;
-                double v = 0;
-                switch (e) {
-                    case Ext::Abs: v = std::fabs(x); break;
-                    case Ext::Acos: v = std::acos(x); break;
-                    case Ext::Acosh: v = std::acosh(x); break;
-                    case Ext::Asin: v = std::asin(x); break;
-                    case Ext::Asinh: v = std::asinh(x); break;
-                    case Ext::Atan: v = std::atan(x); break;
-                    case Ext::Atan2: v = std::atan2(x, y); break;
-                    case Ext::Atanh: v = std::atanh(x); break;
-                    case Ext::Ceil: v = std::ceil(x); break;
-                    case Ext::Cos: v = std::cos(x); break;
-                    case Ext::Cosh: v = std::cosh(x); break;
-                    case Ext::Exp: v = std::exp(x); break;
-                    case Ext::Floor: v = std::floor(x); break;
-                    case Ext::Fmod: v = std::fmod(x, y); break;
-                    case Ext::Log: v = std::log(x); break;
-                    case Ext::Log10: v = std::log10(x); break;
-                    case Ext::Max: v = std::max(x, y); break;
-                    case Ext::Min: v = std::min(x, y); break;
-                    // An integer power is rounded to nearest, so an inexact libm result is not truncated to one less.
-                    case Ext::Pow: v = i.Nature == Nature::Int ? std::rint(std::pow(x, y)) : std::pow(x, y); break;
-                    case Ext::Remainder: v = std::remainder(x, y); break;
-                    case Ext::Rint: v = std::rint(x); break;
-                    case Ext::Round: v = std::round(x); break;
-                    case Ext::Sin: v = std::sin(x); break;
-                    case Ext::Sinh: v = std::sinh(x); break;
-                    case Ext::Sqrt: v = std::sqrt(x); break;
-                    case Ext::Tan: v = std::tan(x); break;
-                    case Ext::Tanh: v = std::tanh(x); break;
-                    default: break;
-                }
-                Write(i, v);
+                const double v = RealFunction(e, x, i.ArgCount > 1 ? D(a[1]) : 0.0);
+                // An integer power is rounded to nearest, so an inexact libm result is not truncated to one less.
+                Write(i, e == Ext::Pow && i.Nature == Nature::Int ? std::rint(v) : v);
                 break;
             }
 
@@ -195,7 +149,7 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
                 if (Registers.Types[a[0]] == Nature::Int) {
                     const int32_t x = R[a[0]].I;
                     int32_t v = k == 0 ? 1 : x;
-                    for (int32_t s = 0; s + 1 < k; ++s) v = Wrap(uint32_t(v) * uint32_t(x));
+                    for (int32_t s = 0; s + 1 < k; ++s) v = IntOf(uint32_t(v) * uint32_t(x));
                     Write(i, v);
                 } else {
                     const double x = R[a[0]].D;
@@ -208,14 +162,12 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
 
             case OpByte(Op::IntCast): R[i.Dst].I = I(a[0]); break;
             case OpByte(Op::FloatCast): R[i.Dst].D = D(a[0]); break;
-            case OpByte(Op::BitCast): R[i.Dst] = Scalar{}; break;
 
             case OpByte(Op::Select2): R[i.Dst] = R[a[0]].I ? R[a[2]] : R[a[1]]; break;
-            case OpByte(Op::Select3): R[i.Dst] = R[a[0]].I == 0 ? R[a[1]] : (R[a[0]].I == 1 ? R[a[2]] : R[a[3]]); break;
 
             case OpByte(Op::LoadField): R[i.Dst] = State[Slot(i.Imm, i.ArgCount ? uint32_t(I(a[0])) : 0)]; break;
-            case LoadUi: R[i.Dst].D = UiAt(State[FieldAt[i.Imm]]).load(Relaxed); break;
-            case StoreUi: UiAt(State[FieldAt[i.Imm]]).store(D(a[i.ArgCount - 1]), Relaxed); break;
+            case LoadUi: R[i.Dst].D = ReadUi(State[FieldAt[i.Imm]]); break;
+            case StoreUi: WriteUi(State[FieldAt[i.Imm]], D(a[i.ArgCount - 1])); break;
             case OpByte(Op::StoreField): {
                 const Reg v = a[i.ArgCount - 1];
                 Scalar &at_slot = State[Slot(i.Imm, i.ArgCount > 1 ? uint32_t(I(a[0])) : 0)];
@@ -224,21 +176,9 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
                 break;
             }
 
-            case OpByte(Op::SoundfileLength):
-            case OpByte(Op::SoundfileRate): {
-                const Soundfile &sf = *Sound[i.Imm];
-                const uint32_t part = std::min<uint32_t>(uint32_t(I(a[0])), Soundfile::Parts - 1);
-                R[i.Dst].I = i.Op == OpByte(Op::SoundfileLength) ? sf.Length[part] : sf.Rate[part];
-                break;
-            }
-            case OpByte(Op::SoundfileRead): {
-                const Soundfile &sf = *Sound[i.Imm];
-                const uint32_t chan = std::min<uint32_t>(uint32_t(I(a[0])), uint32_t(sf.Channel.size()) - 1);
-                const uint32_t part = std::min<uint32_t>(uint32_t(I(a[1])), Soundfile::Parts - 1);
-                const uint32_t at_sample = uint32_t(sf.Offset[part]) + uint32_t(I(a[2]));
-                R[i.Dst].D = sf.Channel[chan][std::min<size_t>(at_sample, sf.Owned[0].size() - 1)];
-                break;
-            }
+            case OpByte(Op::SoundfileLength): R[i.Dst].I = Sound[i.Imm]->LengthOf(uint32_t(I(a[0]))); break;
+            case OpByte(Op::SoundfileRate): R[i.Dst].I = Sound[i.Imm]->RateOf(uint32_t(I(a[0]))); break;
+            case OpByte(Op::SoundfileRead): R[i.Dst].D = Sound[i.Imm]->At(uint32_t(I(a[0])), uint32_t(I(a[1])), uint32_t(I(a[2]))); break;
 
             case OpByte(Op::FConst):
             case OpByte(Op::FVar):
@@ -256,12 +196,13 @@ void Interp::Run(const Code &c, const double *const *in, double *const *out, int
                     Write(i, Frames);
                     break;
                 }
+                const ForeignDesc &d = Plan.Foreign[i.Imm];
                 Scalar args[2]{};
                 for (uint32_t k = 0; k < i.ArgCount && k < 2; ++k) {
-                    if (s->Args[k] == Nature::Int) args[k].I = I(a[k]);
+                    if (d.Args[k] == Nature::Int) args[k].I = I(a[k]);
                     else args[k].D = D(a[k]);
                 }
-                R[i.Dst] = Call(*s, {args, i.ArgCount});
+                R[i.Dst] = Call(d, *s, {args, i.ArgCount});
                 break;
             }
 

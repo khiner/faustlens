@@ -5,6 +5,7 @@ set(FAUST_DIR "${CMAKE_SOURCE_DIR}/lib/faust")
 
 add_executable(faustlens_tests
     main.cpp
+    unit/FlatTest.cpp
     unit/LexerTest.cpp
     unit/ParserTest.cpp
     unit/PrinterTest.cpp
@@ -20,25 +21,23 @@ add_executable(faustlens_tests
     property/CorpusTest.cpp
     property/EditTest.cpp
     property/HoleExtentTest.cpp
-    property/IncrementalTest.cpp
+    property/SessionTest.cpp
+    property/TypesTest.cpp
+    property/TransferTest.cpp
     conformance/BoxCompare.cpp
     conformance/BoxTest.cpp
     conformance/LiftTest.cpp
     conformance/SigParse.cpp
-    conformance/FirParse.cpp
-    conformance/FirTest.cpp
     conformance/UiTest.cpp
     conformance/PlanTest.cpp
     conformance/ImpulseTest.cpp
     conformance/ControlTest.cpp
     conformance/SemanticsTest.cpp
-    conformance/TypeParse.cpp
     conformance/TypeTest.cpp
-    conformance/SigTest.cpp
     conformance/SigCompare.cpp
     conformance/PropagateTest.cpp
     unit/EvalTest.cpp
-    unit/QueryTest.cpp
+    unit/SessionTest.cpp
     unit/MigrateTest.cpp
     unit/NormalizeTest.cpp
     unit/NativeTest.cpp

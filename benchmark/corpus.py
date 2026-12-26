@@ -3,7 +3,6 @@
 import argparse
 import array
 import datetime
-import hashlib
 import json
 import math
 import pathlib
@@ -12,15 +11,10 @@ import statistics
 import subprocess
 
 import footprint
-from run import ROOT, output
+from run import ROOT, cmake_cache, digest, llvm_libraries, output
 
 CORPUS = ROOT / "lib/faust/tests/impulse-tests/dsp"
 BACKENDS = ("native", "llvm-scalar", "llvm-vector")
-
-
-def digest(path):
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def sources(directory, suffixes):
@@ -269,10 +263,10 @@ def main():
     if args.llvm_baseline and args.output.resolve() == args.llvm_baseline.resolve():
         parser.error("output must differ from the LLVM baseline")
     build = args.build.resolve()
-    cache = dict(line.split("=", 1) for line in (build / "CMakeCache.txt").read_text().splitlines() if "=" in line and not line.startswith(("#", "//")))
-    if cache["CMAKE_BUILD_TYPE:STRING"] != "Release":
+    cache = cmake_cache(build)
+    if cache["CMAKE_BUILD_TYPE"] != "Release":
         parser.error("use a Release build")
-    libraries = pathlib.Path(cache["FAUSTLENS_FAUSTLIBRARIES:PATH"])
+    libraries = pathlib.Path(cache["FAUSTLENS_FAUSTLIBRARIES"])
     if args.footprint:
         report = json.loads(args.footprint.read_text())
         check(report)
@@ -287,7 +281,7 @@ def main():
         for row in report["measurements"]:
             row["trace"] = str((args.footprint.parent / row["trace"]).resolve())
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        footprint.measure(report, build, args.output, digest)
+        footprint.measure(report, build, args.output)
         report["footprint"]["provenance"]["timing_report"] = origin
         args.output.write_text(json.dumps(report, indent=2) + "\n")
         args.output.with_suffix(".md").write_text(markdown(report))
@@ -305,7 +299,7 @@ def main():
         "worktree_status": output("git", "status", "--short"),
         "hardware": output("sysctl", "-n", "machdep.cpu.brand_string"),
         "platform": platform.platform(),
-        "compiler": output(cache["CMAKE_CXX_COMPILER:STRING"], "--version"),
+        "compiler": output(cache["CMAKE_CXX_COMPILER"], "--version"),
         "build_flags": {key: value for key, value in cache.items() if key.startswith("CMAKE_CXX_FLAGS")},
         "inputs": {
             "faust_revision": output("git", "-C", "lib/faust", "rev-parse", "HEAD"),
@@ -329,15 +323,9 @@ def main():
         "measurements": [],
     }
     if len(backends) > 1:
-        library = pathlib.Path(cache["FAUSTLENS_LLVM_LIBRARY:FILEPATH"]).resolve()
-        dependencies = [library]
-        for line in output("otool", "-L", str(library)).splitlines()[1:]:
-            dependency = pathlib.Path(line.strip().split(" (", 1)[0])
-            if "LLVM" in dependency.name:
-                dependencies.append(dependency.resolve(strict=True))
         report["llvm"] = {
             "binary_sha256": digest(binaries["llvm-scalar"]),
-            "library_sha256": {str(path): digest(path) for path in dependencies},
+            "library_sha256": {str(path): digest(path) for path in llvm_libraries(cache)},
         }
     if baseline:
         check_baseline(baseline, report)
@@ -372,7 +360,7 @@ def main():
         compare(case_rows, args.output.parent)
         args.output.write_text(json.dumps(report, indent=2) + "\n")
         print(f"{index}/{len(report['cases'])} {case}", flush=True)
-    footprint.measure(report, build, args.output, digest)
+    footprint.measure(report, build, args.output)
     args.output.with_suffix(".md").write_text(markdown(report))
     check(report)
     print(f"Validated {len(report['measurements'])} compiler/runtime measurements; table: {args.output.with_suffix('.md')}")

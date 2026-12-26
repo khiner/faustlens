@@ -7,15 +7,9 @@
 namespace faustlens {
 namespace {
 
-int32_t SoundLength(const Instance *dsp, uint32_t field, uint32_t part) { return dsp->Sound[field]->Length[std::min(part, Soundfile::Parts - 1)]; }
-
-int32_t SoundRate(const Instance *dsp, uint32_t field, uint32_t part) { return dsp->Sound[field]->Rate[std::min(part, Soundfile::Parts - 1)]; }
-
-double SoundRead(const Instance *dsp, uint32_t field, uint32_t channel, uint32_t part, uint32_t frame) {
-    const Soundfile &sf = *dsp->Sound[field];
-    const uint32_t at = uint32_t(sf.Offset[std::min(part, Soundfile::Parts - 1)]) + frame;
-    return sf.Channel[std::min(channel, uint32_t(sf.Channel.size()) - 1)][std::min<size_t>(at, sf.Owned[0].size() - 1)];
-}
+int32_t SoundLength(const Instance *dsp, uint32_t field, uint32_t part) { return dsp->Sound[field]->LengthOf(part); }
+int32_t SoundRate(const Instance *dsp, uint32_t field, uint32_t part) { return dsp->Sound[field]->RateOf(part); }
+double SoundRead(const Instance *dsp, uint32_t field, uint32_t channel, uint32_t part, uint32_t frame) { return dsp->Sound[field]->At(channel, part, frame); }
 
 void Bind(std::vector<uint32_t> &words, const arm64::Relocation &r, uintptr_t address) {
     const uint32_t reg = words[r.Word] & 31;
@@ -57,7 +51,7 @@ NativeCode::Publish(std::shared_ptr<const arm64::Program> program, const faustle
                 case arm64::Binding::Foreign: {
                     const auto &desc = program->Plan.Foreign.at(r.Index);
                     const Symbol *symbol = registry.Find(desc);
-                    if (symbol && !CanCall(*symbol)) symbol = nullptr;
+                    if (symbol && !CanCall(desc, *symbol)) symbol = nullptr;
                     if (!symbol || symbol->Provides != Symbol::Runtime::None) {
                         ReadRuntime(words, r, symbol, desc.Result);
                         continue;

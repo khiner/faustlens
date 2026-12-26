@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Flat.h"
 #include "syntax/Token.h"
 
 #include <cstdint>
@@ -19,8 +20,6 @@ using RefId = uint32_t;
 
 inline constexpr ValueId NoTerm = 0xFFFFFFFFu;
 inline constexpr RefId NoRef = 0xFFFFFFFFu;
-
-constexpr uint64_t Mix(uint64_t h, uint64_t x) { return h ^ (x + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2)); }
 
 // Use deque storage to preserve the map's string_view keys.
 struct StringPool {
@@ -234,7 +233,7 @@ struct Terms {
     std::vector<TermValue> Values;
     std::vector<uint64_t> Hashes;
     std::vector<ValueId> ChildPool;
-    std::unordered_map<uint64_t, std::vector<ValueId>> Buckets;
+    HashIndex Index;
 
     Terms();
 

@@ -2,12 +2,13 @@
 """Measure forward AD in fresh processes and retain classified failures."""
 
 import argparse
-import hashlib
 import json
 import platform
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+
+from run import ROOT, cmake_cache, digest, output
 
 
 def main():
@@ -16,43 +17,35 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("build/differentiation.json"))
     parser.add_argument("--corpus", action="store_true", help="also classify every pinned impulse program")
     args = parser.parse_args()
-    root = Path(__file__).resolve().parent.parent
     binary = (args.build / "benchmark/faustlens_differentiate").resolve()
 
-    def command(*argv, cwd=root):
-        return subprocess.check_output(argv, cwd=cwd, text=True).strip()
-
-    cache = {}
-    for line in (args.build / "CMakeCache.txt").read_text().splitlines():
-        if ":" in line and "=" in line and not line.startswith(("//", "#")):
-            key, value = line.split("=", 1)
-            cache[key.split(":", 1)[0]] = value
+    cache = cmake_cache(args.build)
     if cache.get("CMAKE_BUILD_TYPE") != "Release":
         parser.error("timing comparisons require a Release build")
     jobs = []
-    for source in sorted((root / "benchmark/dsp").glob("*.dsp")):
+    for source in sorted((ROOT / "benchmark/dsp").glob("*.dsp")):
         jobs.extend((source, mode, "all") for mode in ("plain", "columns", "jvp"))
-    source = root / "benchmark/ad/filterbank.dsp"
+    source = ROOT / "benchmark/ad/filterbank.dsp"
     jobs.append((source, "plain", "0"))
     jobs.extend((source, "columns", str(n)) for n in (0, 1, 4, 16))
     jobs.append((source, "jvp", "16"))
-    source = root / "benchmark/ad/mutable_table.dsp"
+    source = ROOT / "benchmark/ad/mutable_table.dsp"
     jobs.extend((source, mode, "all") for mode in ("plain", "columns", "jvp"))
     if args.corpus:
-        jobs.extend((p, "columns", "all") for p in sorted((root / "lib/faust/tests/impulse-tests/dsp").glob("*.dsp")))
+        jobs.extend((p, "columns", "all") for p in sorted((ROOT / "lib/faust/tests/impulse-tests/dsp").glob("*.dsp")))
     report = {
         "schema": 1,
         "date": datetime.now(timezone.utc).isoformat(),
         "platform": platform.platform(),
         "machine": platform.machine(),
-        "cpu": command("sysctl", "-n", "machdep.cpu.brand_string"),
-        "commit": command("git", "rev-parse", "HEAD"),
-        "dirty": bool(command("git", "status", "--porcelain")),
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "compiler": command(cache["CMAKE_CXX_COMPILER"], "--version"),
+        "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
+        "commit": output("git", "rev-parse", "HEAD"),
+        "dirty": bool(output("git", "status", "--porcelain")),
+        "binary_sha256": digest(binary),
+        "compiler": output(cache["CMAKE_CXX_COMPILER"], "--version"),
         "build_type": cache["CMAKE_BUILD_TYPE"],
         "compiler_flags": {key: value for key, value in cache.items() if key.startswith("CMAKE_CXX_FLAGS")},
-        "faustlibraries_commit": command("git", "rev-parse", "HEAD", cwd=root / "lib/faust/libraries"),
+        "faustlibraries_commit": output("git", "-C", "lib/faust/libraries", "rev-parse", "HEAD"),
         "settings": {"sample_rate": 48000, "blocks": [64, 256], "precision": "binary64", "controls": "defaults", "input_offset": 0.25,
                      "validation_frames": 48000, "warmup_ms": 100, "timing_batches": 9, "minimum_batch_frames": 65536,
                      "compile_scope": "fresh Session through native publication, loaded root source", "denormals": "default environment"},
@@ -60,7 +53,7 @@ def main():
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for source, mode, count in jobs:
-        result = {"source": str(source), "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "mode": mode, "requested": count}
+        result = {"source": str(source), "source_sha256": digest(source), "mode": mode, "requested": count}
         try:
             process = subprocess.run([str(binary), str(source), mode, count], capture_output=True, text=True, timeout=60)
             if process.returncode:

@@ -1,17 +1,10 @@
 #include "runtime/Instance.h"
 
-#include "eval/Fold.h"
-
 #include <algorithm>
-#include <atomic>
 #include <format>
 #include <stdexcept>
 
 namespace faustlens {
-namespace {
-constexpr std::memory_order Relaxed = std::memory_order_relaxed;
-std::atomic_ref<double> UiAt(Scalar &s) { return std::atomic_ref<double>(s.D); }
-} // namespace
 
 Instance::Instance(const faustlens::Plan &p, const UiNode &ui, const faustlens::Registry &reg, const InstanceLayout *layout)
     : OwnedLayout(layout ? nullptr : std::make_unique<InstanceLayout>(p)), Layout(layout ? *layout : *OwnedLayout), Plan(p), Registry(reg),
@@ -21,7 +14,7 @@ Instance::Instance(const faustlens::Plan &p, const UiNode &ui, const faustlens::
     for (size_t i = 0; i < p.Foreign.size(); ++i) {
         const ForeignDesc &d = p.Foreign[i];
         const faustlens::Symbol *s = Registry.Find(d);
-        if (s && CanCall(*s)) {
+        if (s && CanCall(d, *s)) {
             Symbol[i] = s;
             continue;
         }
@@ -33,7 +26,7 @@ Instance::Instance(const faustlens::Plan &p, const UiNode &ui, const faustlens::
 
     ForEachWidget(ui, [&](const UiNode &w) {
         const uint32_t label = w.WidgetLabel;
-        if (std::ranges::any_of(Zones, [&](const Zone &z) { return z.Label == label; })) return true;
+        if (std::ranges::any_of(Zones, [&](const Zone &z) { return z.Label == label; })) return;
         Zone z;
         z.Label = label;
         z.Kind = w.Kind;
@@ -41,7 +34,6 @@ Instance::Instance(const faustlens::Plan &p, const UiNode &ui, const faustlens::
         for (uint32_t f = 0; f < p.Fields.size(); ++f)
             if (p.Fields[f].Kind == FieldKind::Widget && p.Fields[f].Label == label) z.Fields.push_back(f);
         Zones.push_back(std::move(z));
-        return true;
     });
 }
 
@@ -62,7 +54,7 @@ void Instance::Constants(double rate) {
 
 void Instance::ResetControls() {
     for (const Zone &z : Zones)
-        for (const uint32_t f : z.Fields) UiAt(State[FieldAt[f]]).store(z.Init, Relaxed);
+        for (const uint32_t f : z.Fields) WriteUi(State[FieldAt[f]], z.Init);
 }
 
 void Instance::Clear() {
@@ -95,14 +87,12 @@ void Instance::LoadSoundfiles(SoundfileReader *reader) {
 void Instance::SetControl(uint32_t label, double value) {
     for (const Zone &z : Zones)
         if (z.Label == label)
-            for (const uint32_t f : z.Fields) UiAt(State[FieldAt[f]]).store(value, Relaxed);
+            for (const uint32_t f : z.Fields) WriteUi(State[FieldAt[f]], value);
 }
 
 double Instance::Control(uint32_t label) const {
     for (const Zone &z : Zones)
-        if (z.Label == label && !z.Fields.empty())
-            // The audio thread can update bargraphs during this read.
-            return UiAt(const_cast<Scalar &>(State[FieldAt[z.Fields[0]]])).load(Relaxed);
+        if (z.Label == label && !z.Fields.empty()) return ReadUi(State[FieldAt[z.Fields[0]]]);
     return 0;
 }
 

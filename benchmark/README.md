@@ -37,6 +37,29 @@ Their benchmark-specific entitlement permits loading the separately built librar
 The native and LLVM executables use Hardened Runtime and permit JIT execution.
 LLVM 21 builds the pinned source without patches.
 
+## Whole-project rebuilds
+
+`faustlens_daw` measures the time from an edit to new code with matched DSP state for a generated project.
+The project mixes synthesizer, drum and effect tracks through equalizers, a compressor, reverb and echo sends, and a limiter.
+
+```sh
+build/benchmark/faustlens_daw          # 12, 24, 48 and 96 tracks
+build/benchmark/faustlens_daw 32 200
+```
+
+Each edit changes one number and rebuilds the program.
+The table shows median milliseconds per stage, the first build, the number of sample-rate instructions, the machine code size, and the audio load as a share of one core at 48 kHz.
+Run it on an otherwise idle machine.
+
+On an Apple M5 Ultra, using one core:
+
+| Tracks | Rebuild | Sample instructions | Audio load |
+|---:|---:|---:|---:|
+| 12 | 33 ms | 10,144 | 8% |
+| 24 | 64 ms | 19,388 | 19% |
+| 48 | 129 ms | 37,877 | 43% |
+| 96 | 270 ms | 74,853 | 93% |
+
 ## Impulse corpus comparison
 
 `corpus.py` compares FaustLens with LLVM scalar across all 101 programs in the pinned [Faust impulse corpus](../lib/faust/tests/impulse-tests/dsp).

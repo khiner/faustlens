@@ -24,10 +24,7 @@ int main(int argc, char **argv) {
         PrepareThread();
         const auto path = std::filesystem::canonical(argv[1]);
         const std::string backend = argv[2], name = path.stem().string();
-        std::ifstream file(path);
-        if (!file) throw std::runtime_error("cannot read source");
-        const std::string source{std::istreambuf_iterator<char>(file), {}};
-        auto compiled = corpus::Compile(path, source, backend);
+        auto compiled = corpus::Compile(path, ReadSource(path), backend);
         auto stage = Clock::now();
         ReferenceOwner dsp(corpus::Create(compiled));
         Reference candidate = dsp.Dsp;
@@ -45,24 +42,19 @@ int main(int argc, char **argv) {
         std::vector<Rendering> rendering;
         for (int block : Blocks) rendering.push_back(Render(candidate, block, 0.25));
         __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
-        rusage usage{};
-        getrusage(RUSAGE_SELF, &usage);
         std::cout << std::setprecision(17) << "{\"case\":" << std::quoted(name) << ",\"backend\":" << std::quoted(backend)
-                  << ",\"compile_ms\":" << compiled.Elapsed << ",\"compile_peak_rss_bytes\":" << compiled.PeakRss
-                  << ",\"process_peak_rss_bytes\":" << usage.ru_maxrss << ",\"create_ms\":" << creation << ",\"init_ms\":" << initialization
-                  << ",\"inputs\":" << candidate.Inputs << ",\"outputs\":" << candidate.Outputs;
-        std::cout << ",\"render\":[";
-        for (size_t b = 0; b < rendering.size(); ++b) {
-            if (b) std::cout << ',';
-            std::cout << "{\"block\":" << Blocks[b] << ",\"p50_ns_per_frame\":" << Quantile(rendering[b].NsPerFrame, 0.5)
-                      << ",\"p95_ns_per_frame\":" << Quantile(rendering[b].NsPerFrame, 0.95) << ",\"ns_per_frame\":[";
-            for (size_t i = 0; i < rendering[b].NsPerFrame.size(); ++i) {
-                if (i) std::cout << ',';
-                std::cout << rendering[b].NsPerFrame[i];
-            }
-            std::cout << "]}";
-        }
-        std::cout << ']';
+                  << ",\"compile_ms\":" << compiled.Elapsed << ",\"compile_peak_rss_bytes\":" << compiled.PeakRss << ",\"process_peak_rss_bytes\":" << PeakRss()
+                  << ",\"create_ms\":" << creation << ",\"init_ms\":" << initialization << ",\"inputs\":" << candidate.Inputs
+                  << ",\"outputs\":" << candidate.Outputs;
+        std::cout << ",\"render\":";
+        size_t b = 0;
+        Array(Blocks, [&](int block) {
+            const std::vector<double> &ns = rendering[b++].NsPerFrame;
+            std::cout << "{\"block\":" << block << ",\"p50_ns_per_frame\":" << Quantile(ns, 0.5) << ",\"p95_ns_per_frame\":" << Quantile(ns, 0.95)
+                      << ",\"ns_per_frame\":";
+            Array(ns);
+            std::cout << '}';
+        });
 #ifdef BENCH_LLVM
         std::cout << ",\"faust_version\":" << std::quoted(getCLibFaustVersion()) << ",\"target\":" << std::quoted(getDSPMachineTarget())
                   << ",\"options\":" << std::quoted(compiled.Code->getCompileOptions());

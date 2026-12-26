@@ -35,7 +35,6 @@ endforeach()
 
 string(APPEND BODY "\nconstexpr StdlibEntry Entries[] = {\n${TABLE}};\n\n")
 string(APPEND BODY "}  // namespace\n\n")
-string(APPEND BODY "const char *EmbeddedStdlibSha() { return \"${SHA}\"; }\n\n")
 string(APPEND BODY "std::span<const StdlibEntry> EmbeddedStdlib() {\n")
 string(APPEND BODY "    return {Entries, ${INDEX}};\n}\n\n")
 string(APPEND BODY "}  // namespace faustlens\n")

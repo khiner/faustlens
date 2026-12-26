@@ -1,8 +1,7 @@
 // Published source data and refs remain valid until their snapshot is replaced.
 #pragma once
 
-#include "query/Query.h"
-#include "syntax/Term.h"
+#include "files/Session.h"
 
 #include <cstdint>
 #include <optional>
@@ -58,6 +57,6 @@ ValueId ProcessBody(const Terms &, ValueId program);
 // Return the specific process body occurrence.
 RefId ProcessBodyRef(const Terms &, const FileView &);
 
-Snapshot Publish(Session &, const std::vector<std::string> &open_paths);
+Snapshot Publish(Session &, const std::vector<std::string> &open_paths, std::vector<Diagnostic> = {});
 
 } // namespace faustlens

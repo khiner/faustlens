@@ -155,7 +155,7 @@ struct Construction {
                 if (!IsZeroNum(S, db)) result = Add(result, Mul(Mul(id, Ext1(Ext::Log, a)), db));
                 return result;
             }
-            default: return S.Error;
+            default: throw ConstructionError{"no derivative rule for this operation"};
         }
     }
 
@@ -167,7 +167,7 @@ struct Construction {
         Memo[id] = reserved;
         for (const SigId p : Projections[id]) {
             const uint32_t branch = S.Get(p).Payload;
-            Memo[p] = Active[p] ? S.Make(SigKind::Proj, 0, branch, 0, {reserved}) : Zero;
+            Memo[p] = Active[p] ? S.MakeProj(reserved, branch) : Zero;
         }
         std::vector<SigId> tangent;
         tangent.reserve(branches.size());
@@ -176,7 +176,7 @@ struct Construction {
         Memo[id] = closed;
         if (closed != reserved)
             for (const SigId p : Projections[id])
-                if (Active[p]) Memo[p] = S.Make(SigKind::Proj, 0, S.Get(p).Payload, 0, {closed});
+                if (Active[p]) Memo[p] = S.MakeProj(closed, S.Get(p).Payload);
         CheckBudget();
         return closed;
     }
@@ -185,15 +185,9 @@ struct Construction {
         CheckBudget();
         if (!Active[id]) return Zero;
         if (Memo[id] != NoSig) return Memo[id];
-        const SigNode node = S.Get(id);
+        const Node node = S.Get(id);
         const SigKind kind = S.KindOf(id);
         const std::vector<SigId> k(S.Children(id).begin(), S.Children(id).end());
-        struct OriginScope {
-            Signals &S;
-            ValueId Saved;
-            ~OriginScope() { S.OriginNow = Saved; }
-        } origin{S, S.OriginNow};
-        S.OriginNow = S.OriginOf(id);
         SigId out = Zero;
         if (Seed[id] >= 0) {
             out = Num(Coefficient(Request, size_t(Seed[id]), Direction));
@@ -221,7 +215,6 @@ struct Construction {
                 case SigKind::Delay: out = SimpDelay(S, DelayInput(k[0]), k[1]); break;
                 case SigKind::Prefix: out = S.Make(SigKind::Prefix, 0, id, 1, {Go(k[0]), Go(k[1])}); break;
                 case SigKind::Select2: out = Select(k[0], Go(k[1]), Go(k[2])); break;
-                case SigKind::Select3: out = S.Make(SigKind::Select3, {k[0], Go(k[1]), Go(k[2]), Go(k[3])}); break;
                 case SigKind::VBargraph:
                 case SigKind::HBargraph: out = Go(k[2]); break;
                 case SigKind::Attach: out = S.Make(SigKind::Attach, {Go(k[0]), k[1]}); break;
@@ -232,7 +225,6 @@ struct Construction {
                     out = SimpControl(S, PrefixValue(k[0]) && PrefixValue(tangent) ? tangent : PreserveRate(tangent, k[0]), k[1]);
                     break;
                 }
-                case SigKind::Enable: out = S.Make(SigKind::Enable, {Go(k[0]), k[1]}); break;
                 case SigKind::WRTbl: {
                     // Seed-independent initialization gives the tangent table zero initial values.
                     const SigId gen = S.Make(SigKind::Gen, {Zero});
@@ -316,7 +308,8 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
             for (const SigId child : s.Children(id)) pending.push_back(child);
         }
     }
-    const std::vector<Nature> nature = InferNatures(s);
+    Types types(s);
+    const std::vector<Nature> &nature = types.Natures(roots);
     std::vector<int32_t> seed(n, -1);
     std::vector<std::vector<SigId>> seedNodes(p), structuralParents(n), activeParents(n);
     std::vector<const UiItem *> descriptions(p, nullptr);
@@ -336,9 +329,8 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
     for (SigId id = 0; id < n; ++id) {
         if (!reachable[id]) continue;
         const SigKind kind = s.KindOf(id);
-        const SigNode node = s.Get(id);
+        const Node node = s.Get(id);
         const auto k = s.Children(id);
-        if (kind == SigKind::Error) return fail("primal graph contains an error signal");
         if (Continuous(kind) || kind == SigKind::Button || kind == SigKind::Checkbox) {
             const auto found = selected.find(s.Str(node.Payload));
             if (found == selected.end()) continue;
@@ -366,16 +358,13 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
             bool active = real;
             switch (kind) {
                 case SigKind::IntCast:
-                case SigKind::BitCast:
                 case SigKind::SoundfileLength:
                 case SigKind::SoundfileRate:
                 case SigKind::SoundfileBuffer: active = false; break;
-                case SigKind::Select2:
-                case SigKind::Select3: active &= i != 0; break;
+                case SigKind::Select2: active &= i != 0; break;
                 case SigKind::Delay:
                 case SigKind::Attach:
                 case SigKind::Control:
-                case SigKind::Enable:
                 case SigKind::RDTbl: active &= i == 0; break;
                 case SigKind::WRTbl: active &= i == 1 || i == 3; break;
                 case SigKind::VBargraph:
@@ -402,7 +391,7 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
                 result.Error = "derivative diagnostics exceed request count budget";
                 return;
             }
-            result.Diagnostics.push_back({kind, j, id, id == NoSig ? NoTerm : s.OriginOf(id), why});
+            result.Diagnostics.push_back({kind, j, id, why});
             if (kind == DerivativeDiagnosticKind::Unsupported && result.Error.empty()) result.Error = request.Controls[j] + ": " + why;
         };
         if (seedNodes[j].empty()) {
@@ -424,19 +413,15 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
             const auto moving = [&](size_t i) { return i < k.size() && active[k[i]]; };
             if (kind == SigKind::FFun && std::any_of(k.begin(), k.end(), [&](SigId c) { return active[c]; }))
                 report(DerivativeDiagnosticKind::Unsupported, id, "active foreign function requires a derivative rule");
-            else if (kind == SigKind::Enable)
-                report(DerivativeDiagnosticKind::Unsupported, id, "raw Enable must be normalized to Control before differentiation");
-            else if (kind == SigKind::BitCast) report(DerivativeDiagnosticKind::Unsupported, id, "active bit reinterpretation is unsupported");
             else if (kind == SigKind::Gen || (kind == SigKind::Prefix && depends(0)))
                 report(DerivativeDiagnosticKind::Unsupported, id, "seed-dependent initialization is unsupported");
-            else if ((kind == SigKind::Select2 || kind == SigKind::Select3) && depends(0))
+            else if (kind == SigKind::Select2 && depends(0))
                 report(DerivativeDiagnosticKind::Barrier, id, "selector changes use the executed-branch convention");
             else if (kind == SigKind::Delay && depends(1)) report(DerivativeDiagnosticKind::Barrier, id, "integer delay amount has zero local derivative");
             else if (kind == SigKind::RDTbl && depends(1)) report(DerivativeDiagnosticKind::Barrier, id, "table read index has zero local derivative");
             else if (kind == SigKind::WRTbl && (depends(0) || depends(2)))
                 report(DerivativeDiagnosticKind::Barrier, id, "table size or write index has zero local derivative");
-            else if ((kind == SigKind::Control || kind == SigKind::Enable) && depends(1))
-                report(DerivativeDiagnosticKind::Barrier, id, "clock changes use the executed-clock convention");
+            else if (kind == SigKind::Control && depends(1)) report(DerivativeDiagnosticKind::Barrier, id, "clock changes use the executed-clock convention");
             else if (kind == SigKind::SoundfileBuffer || kind == SigKind::SoundfileLength || kind == SigKind::SoundfileRate)
                 report(DerivativeDiagnosticKind::Barrier, id, "soundfile addressing has zero local derivative");
             else if (kind == SigKind::IntCast || (!StructuralHandle(kind) && nature[id] == Nature::Int && kind != SigKind::Proj && kind != SigKind::FloatCast))
@@ -465,11 +450,7 @@ DifferentiateResult Differentiate(Signals &s, std::span<const SigId> roots, cons
                     for (size_t id = 0; id < n; ++id) active[id] |= activity[j][id];
             }
             Construction construction{s, nature, active, seed, projections, request, direction};
-            for (size_t output = 0; output < roots.size(); ++output) {
-                const SigId tangent = construction.Go(roots[output]);
-                if (s.IsError(tangent)) throw ConstructionError{"failed to construct tangent signal"};
-                result.Tangents[output * d + direction] = tangent;
-            }
+            for (size_t output = 0; output < roots.size(); ++output) { result.Tangents[output * d + direction] = construction.Go(roots[output]); }
         }
     } catch (const ConstructionError &error) {
         result.Error = error.Reason;

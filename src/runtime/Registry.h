@@ -16,11 +16,8 @@ union Scalar {
     int32_t I;
 };
 
+// What a foreign name is bound to.
 struct Symbol {
-    ForeignKind Kind = ForeignKind::Function;
-    Nature Result = Nature::Real;
-    std::vector<Nature> Args;
-
     enum class Runtime : uint8_t { None, SampleRate, BlockSize };
     Runtime Provides = Runtime::None;
 
@@ -30,7 +27,7 @@ struct Symbol {
 };
 
 struct Registry {
-    std::map<std::string, Symbol> ByKey;
+    std::map<ForeignDesc, Symbol> Symbols;
 
     static const Registry &Builtin();
 
@@ -48,7 +45,7 @@ uintptr_t MathAddress(Ext);
 
 // Check CanCall before invoking a scalar thunk of up to two arguments.
 // Resolve Runtime symbols through the instance.
-bool CanCall(const Symbol &);
-Scalar Call(const Symbol &, std::span<const Scalar> args);
+bool CanCall(const ForeignDesc &, const Symbol &);
+Scalar Call(const ForeignDesc &, const Symbol &, std::span<const Scalar> args);
 
 } // namespace faustlens

@@ -1,12 +1,12 @@
 // Intern equivalent environment layers for evaluation memo keys.
 #pragma once
 
+#include "Flat.h"
 #include "box/Box.h"
 #include "syntax/Term.h"
 
 #include <cstdint>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
@@ -41,9 +41,9 @@ struct Envs {
     };
     std::vector<Node> Nodes;
     std::vector<Binding> Pool;
-    std::unordered_map<uint64_t, std::vector<EnvId>> Buckets;
-    // Index imported definitions to avoid scanning the full library on lookup.
-    std::vector<std::unordered_map<StrId, uint32_t>> Index;
+    HashIndex Layers;
+    // Find a binding in Pool by layer and name.
+    HashIndex Names;
 
     Envs();
 

@@ -10,67 +10,22 @@ namespace faustlens {
 
 namespace {
 
-// Sort groups after construction to separate insertion and emission order.
-struct Folder {
-    uint8_t Orient = 0;
-    std::string Raw;
-    // Reuse groups and append widgets.
-    std::vector<std::pair<std::string, size_t>> Order;
-    std::vector<Folder> Groups;
-    std::vector<const UiItem *> Widgets;
-    std::vector<bool> IsGroup;
-};
-
-Folder *Descend(Folder &f, const PathSeg &seg) {
-    for (size_t i = 0; i < f.Order.size(); ++i)
-        if (f.IsGroup[i] && f.Order[i].first == seg.Name) return &f.Groups[f.Order[i].second];
-    f.Groups.push_back(Folder{seg.Group, seg.Name, {}, {}, {}, {}});
-    f.Order.emplace_back(seg.Name, f.Groups.size() - 1);
-    f.IsGroup.push_back(true);
-    return &f.Groups.back();
+// The group of this name inside another, added if it is new.
+UiNode &Descend(UiNode &group, const PathSeg &seg) {
+    for (UiNode &c : group.Children)
+        if (c.IsGroup && c.Raw == seg.Name) return c;
+    return group.Children.emplace_back(UiNode{.IsGroup = true, .Orient = seg.Group, .Raw = seg.Name});
 }
 
-UiNode Finish(const Folder &f, bool root, std::string_view root_name) {
-    UiNode n;
-    n.IsGroup = true;
-    n.Orient = f.Orient;
-    n.Raw = f.Raw;
-    ExtractMetadata(f.Raw, n.Label, n.Meta);
-    if (root && n.Label.empty()) n.Label = std::string(root_name);
-
-    struct Entry {
-        std::string Key;
-        UiNode Node;
-    };
-    std::vector<Entry> entries;
-    for (size_t i = 0; i < f.Order.size(); ++i) {
-        const size_t at = f.Order[i].second;
-        if (f.IsGroup[i]) {
-            entries.push_back({f.Order[i].first, Finish(f.Groups[at], false, root_name)});
-        } else {
-            const UiItem &w = *f.Widgets[at];
-            UiNode c;
-            c.Kind = w.Kind;
-            c.Raw = w.Path.back().Name;
-            ExtractMetadata(c.Raw, c.Label, c.Meta);
-            c.Init = w.Init;
-            c.Min = w.Min;
-            c.Max = w.Max;
-            c.Step = w.Step;
-            c.WidgetLabel = w.Label;
-            entries.push_back({f.Order[i].first, std::move(c)});
-        }
-    }
-    // Sort groups and widgets by raw label bytes, excluding orientation.
-    std::ranges::stable_sort(entries, [](const Entry &a, const Entry &b) { return a.Key < b.Key; });
-    for (Entry &e : entries) n.Children.push_back(std::move(e.Node));
-    return n;
+// Name the nodes and sort each group by raw label bytes, once every widget is in place.
+void Finish(UiNode &n) {
+    ExtractMetadata(n.Raw, n.Label, n.Meta);
+    std::ranges::stable_sort(n.Children, {}, &UiNode::Raw);
+    for (UiNode &c : n.Children) Finish(c);
 }
-
-} // namespace
 
 // Assign bargraph counters after determining emission order.
-static void NameTheUnnamed(UiNode &n, int &h, int &v) {
+void NameTheUnnamed(UiNode &n, int &h, int &v) {
     if (n.Label.empty()) {
         if (n.IsGroup) n.Label = "0x00";
         else if (n.Kind == UiKind::HBargraph) n.Label = std::format("hbargraph{}", h++);
@@ -79,6 +34,8 @@ static void NameTheUnnamed(UiNode &n, int &h, int &v) {
     }
     for (UiNode &c : n.Children) NameTheUnnamed(c, h, v);
 }
+
+} // namespace
 
 std::map<uint32_t, int> KeepCounts(const Signals &sigs, std::span<const SigId> roots) {
     std::map<uint32_t, int> keep;
@@ -90,25 +47,22 @@ std::map<uint32_t, int> KeepCounts(const Signals &sigs, std::span<const SigId> r
 }
 
 UiNode BuildUiTree(std::span<const UiItem> items, std::string_view root_name, const std::map<uint32_t, int> &keep) {
-    Folder root;
+    UiNode root{.IsGroup = true};
     for (const UiItem &w : items) {
         const auto it = keep.find(w.Label);
         if (it == keep.end()) continue;
-        Folder *f = &root;
-        for (size_t i = 0; i + 1 < w.Path.size(); ++i) f = Descend(*f, w.Path[i]);
+        UiNode *group = &root;
+        for (const PathSeg &seg : std::span(w.Path).first(w.Path.size() - 1)) group = &Descend(*group, seg);
         // Count distinct widget nodes in the graph.
-        int already = 0;
-        for (size_t i = 0; i < f->Order.size(); ++i)
-            if (!f->IsGroup[i] && f->Widgets[f->Order[i].second]->Label == w.Label) ++already;
-        for (int n = already; n < it->second; ++n) {
-            f->Widgets.push_back(&w);
-            f->Order.emplace_back(w.Path.back().Name, f->Widgets.size() - 1);
-            f->IsGroup.push_back(false);
-        }
+        const auto already = std::ranges::count_if(group->Children, [&](const UiNode &c) { return !c.IsGroup && c.WidgetLabel == w.Label; });
+        const UiNode widget{.Kind = w.Kind, .Raw = w.Path.back().Name, .Init = w.Init, .Min = w.Min, .Max = w.Max, .Step = w.Step, .WidgetLabel = w.Label};
+        if (it->second > already) group->Children.insert(group->Children.end(), size_t(it->second - already), widget);
     }
 
     // Use the sole enclosing group as root, otherwise use the program name.
-    UiNode out = (root.Order.size() == 1 && root.IsGroup[0]) ? Finish(root.Groups[root.Order[0].second], true, root_name) : Finish(root, true, root_name);
+    UiNode out = root.Children.size() == 1 && root.Children[0].IsGroup ? std::move(root.Children[0]) : std::move(root);
+    Finish(out);
+    if (out.Label.empty()) out.Label = std::string(root_name);
     int h = 0, v = 0;
     NameTheUnnamed(out, h, v);
     return out;

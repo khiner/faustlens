@@ -3,12 +3,11 @@ import datetime
 import json
 import pathlib
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
 
-from run import ROOT, output
+from run import ROOT, digest, output, stripped_size
 
 
 def object_sizes(path):
@@ -51,7 +50,7 @@ def object_sizes(path):
             "metadata_bytes": len(metadata), "unwind_bytes": unwind, "object_bytes": len(data), "sections": sections}
 
 
-def compiler_images(build, backends, digest):
+def compiler_images(build, backends):
     images = {}
     for backend in backends:
         mode = "native" if backend == "native" else "llvm"
@@ -77,23 +76,19 @@ def compiler_images(build, backends, digest):
                     continue
                 dependencies[str(dependency)] = {"bytes": dependency.stat().st_size, "sha256": digest(dependency)}
                 pending.append(dependency)
-        with tempfile.TemporaryDirectory() as directory:
-            stripped = pathlib.Path(directory) / binary.name
-            shutil.copyfile(binary, stripped)
-            subprocess.run(["strip", "-S", "-x", str(stripped)], check=True, capture_output=True)
-            stripped_bytes = stripped.stat().st_size
+        stripped_bytes = stripped_size(binary)
         images[mode] = {"executable_bytes": binary.stat().st_size, "stripped_executable_bytes": stripped_bytes,
                         "sha256": digest(binary), "dependencies": dependencies,
                         "distribution_bytes": stripped_bytes + sum(d["bytes"] for d in dependencies.values())}
     return images
 
 
-def measure(report, build, destination, digest):
+def measure(report, build, destination):
     provenance = {"utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "revision": output("git", "rev-parse", "HEAD"),
                   "worktree_status": output("git", "status", "--short"),
                   "binary_sha256": {mode: digest(build / "benchmark" / ("faustlens_memory_" + mode))
                                     for mode in ("native", "llvm") if mode == "native" or "llvm-scalar" in report["backends"]}}
-    report["footprint"] = {"provenance": provenance, "compiler_images": compiler_images(build, report["backends"], digest), "measurements": []}
+    report["footprint"] = {"provenance": provenance, "compiler_images": compiler_images(build, report["backends"]), "measurements": []}
     with tempfile.TemporaryDirectory() as directory:
         obj = pathlib.Path(directory) / "dsp.o"
         for index, timing in enumerate(report["measurements"], 1):

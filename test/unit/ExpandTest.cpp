@@ -1,7 +1,6 @@
 #include "eval/Expand.h"
 #include "conformance/BoxCompare.h"
 #include "doctest.h"
-#include "query/Query.h"
 #include "query/Snapshot.h"
 #include "syntax/Splice.h"
 
@@ -19,7 +18,8 @@ TEST_CASE("materialization preserves lexical scope and program semantics") {
         CAPTURE(source);
         Session session;
         session.SetBuffer("/expand.dsp", source);
-        const auto before{session.Process("/expand.dsp")};
+        Evaluator before{session, "/expand.dsp"};
+        const auto original{before.Process()};
         const auto snapshot{Publish(session, {"/expand.dsp"})};
         const auto &file{*snapshot.File("/expand.dsp")};
         const auto selected{Innermost(file, uint32_t(source.find(needle)))};
@@ -27,9 +27,10 @@ TEST_CASE("materialization preserves lexical scope and program semantics") {
         REQUIRE_MESSAGE(edit, (edit.Declined ? edit.Declined : ""));
         const auto script{SpliceContext(session.Terms, file.Text, file.Refs, file.Tokens).Splice(edit)};
         session.SetBuffer(file.Path, ApplyScript(source, script));
-        const auto after{session.Process(file.Path)};
-        REQUIRE_FALSE(session.Boxes.IsError(after));
-        CHECK(test::Isomorphic({session.Boxes, session.Terms}, before, {session.Boxes, session.Terms}, after).has_value());
+        Evaluator after{session, file.Path};
+        const auto rewritten{after.Process()};
+        REQUIRE_FALSE(after.Boxes.IsError(rewritten));
+        CHECK(test::Isomorphic({before.Boxes, session.Terms}, original, {after.Boxes, session.Terms}, rewritten).has_value());
         const auto stale{Expand(session, file, selected)};
         if (!script.empty()) CHECK_FALSE(stale);
     }

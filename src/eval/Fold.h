@@ -1,11 +1,10 @@
 #pragma once
 
+#include "Arena.h"
+
 #include <cstdint>
 
 namespace faustlens {
-
-// Saturate double-to-int conversions and map NaN to zero.
-int32_t ToInt(double);
 
 struct Num {
     bool IsInt = true;

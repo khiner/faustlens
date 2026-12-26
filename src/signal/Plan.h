@@ -7,16 +7,16 @@
 #include "signal/Ui.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <expected>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace faustlens {
-
-struct Session;
 
 using Reg = uint32_t;
 inline constexpr Reg NoReg = 0xFFFFFFFFu;
@@ -34,9 +34,7 @@ enum class Op : uint8_t {
     Extended,
     IntCast,
     FloatCast,
-    BitCast,
     Select2, // args: selector, then the two branches
-    Select3, // args: selector, then the three
 
     LoadField, // imm: field. args: [index]
     StoreField, // imm: field. args: [index,] value
@@ -71,6 +69,21 @@ struct Instr {
     uint32_t Args = 0, ArgCount = 0;
 };
 
+// The exponent of a power that is compiled as repeated multiplication, given the instruction that defines the exponent.
+inline std::optional<int32_t> PowerExponent(const Instr *e) {
+    if (!e) return {};
+    // Match reference specialization, including negative integer exponents.
+    if (Op(e->Op) == Op::ConstInt) {
+        const int32_t k = IntOf(e->Imm);
+        if (k <= 8) return k;
+    } else if (Op(e->Op) == Op::ConstReal) {
+        const double v = RealOf(e->Imm, e->Aux);
+        double whole;
+        if (std::modf(v, &whole) == 0.0 && v >= 0 && v <= 8) return int32_t(v);
+    }
+    return {};
+}
+
 enum class FieldKind : uint8_t {
     // Use IOTA indexing for rings and end-of-frame copies for short history.
     Delay,
@@ -85,9 +98,8 @@ struct Field {
     FieldKind Kind = FieldKind::Perm;
     Nature Nature = Nature::Real;
     SigId Sig = NoSig;
-    // Hash includes numeric literal values, and Shape omits them.
-    uint64_t Hash = 0, Shape = 0;
-    ValueId Origin = NoTerm;
+    // The bounds that lowering assumed for the field's values, and relied on to omit table index clamps.
+    double Lo = std::numeric_limits<double>::lowest(), Hi = std::numeric_limits<double>::max();
     uint32_t Extent = 1; // slots, 1 for a scalar
     bool Ring = false;
     int32_t MaxDelay = 0;
@@ -114,6 +126,8 @@ struct ForeignDesc {
     std::string Name;
     Nature Result = Nature::Real;
     std::vector<Nature> Args;
+
+    auto operator<=>(const ForeignDesc &) const = default;
 };
 
 struct Plan {
@@ -136,29 +150,10 @@ struct Plan {
     auto &Band(this auto &&self, faustlens::Band b) { return self.Bands[size_t(b)]; }
 };
 
-// Signals must outlive Graph.
-struct Graph {
-    Graph(Session &, const std::string &path, Signals &, bool add_normal_form = true, MathBindings = MathBindings::LateBound);
+// Lower the nodes reachable from roots.
+std::expected<Plan, std::string> Lower(const Signals &, Types &, std::span<const SigId> roots);
 
-    Propagator Prop;
-    BoxId Box = NoBox;
-    Arity Arity;
-    std::vector<SigId> Outs;
-    bool Ok = false;
-
-    // Outs after constant propagation, which Lower and Ui read.
-    const std::vector<SigId> &Lowered() const;
-    // Lower nodes reachable from Lowered.
-    std::expected<Plan, std::string> Lower() const;
-    // Return widgets present after simplification and constant propagation.
-    UiNode Ui(std::string_view root_name) const;
-
-private:
-    mutable std::vector<SigId> LoweredFrom, LoweredOuts;
-    mutable std::unordered_map<SigId, SigId> LoweredMemo;
-    mutable bool HasLowered = false, LoweredDividesByZero = false;
-};
-
+// Excludes widget ranges and defaults, which an instance takes from the UI.
 uint64_t Hash(const Plan &);
 
 } // namespace faustlens

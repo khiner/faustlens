@@ -1,19 +1,23 @@
+// Find which expressions declare a program's controls.
 #pragma once
-#include "query/Snapshot.h"
+
+#include "syntax/Term.h"
+
+#include <string>
+#include <vector>
 
 namespace faustlens {
-struct Plan;
-struct SourceOccurrences {
-    std::string Path;
-    std::vector<Span> Spans;
+struct Graph;
+
+struct ControlOrigin {
+    std::string Label; // the control's label path, innermost first as in a Plan
+    ValueId Term;
+
+    auto operator<=>(const ControlOrigin &) const = default;
 };
-struct ControlOrigins {
-    std::vector<ValueId> Terms;
-    std::vector<SourceOccurrences> Files;
-    size_t Controls{0};
-    bool Ambiguous{false};
-};
-// Return candidate source occurrences; equal interned terms can include declarations outside the executed expression.
-ControlOrigins FindControlOrigins(Session &, const Plan &, uint32_t label);
-std::vector<Span> OriginSpans(const FileView &, std::span<const ValueId>);
+
+// Return every control that the compiled program keeps, with an expression that evaluated to it, in label order.
+// Equal terms are one expression, so its places can include some that the program never reached.
+std::vector<ControlOrigin> ControlOrigins(const Graph &);
+
 } // namespace faustlens

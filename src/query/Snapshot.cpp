@@ -107,11 +107,11 @@ RefId ProcessBodyRef(const Terms &t, const FileView &f) {
     return NoRef;
 }
 
-Snapshot Publish(Session &s, const std::vector<std::string> &open_paths) {
+Snapshot Publish(Session &s, const std::vector<std::string> &open_paths, std::vector<Diagnostic> diags) {
     Snapshot snap;
     snap.Revision = s.Revision;
     for (const std::string &path : open_paths) {
-        const TermsResult &t = s.TermsOf(path);
+        const ParsedFile &t = s.TermsOf(path);
         FileView v;
         v.Path = path;
         v.Text = t.Text;
@@ -120,7 +120,7 @@ Snapshot Publish(Session &s, const std::vector<std::string> &open_paths) {
         v.Tokens = t.Tokens;
         snap.Files.push_back(std::move(v));
     }
-    snap.Diags = s.Diagnostics();
+    snap.Diags = std::move(diags);
     return snap;
 }
 

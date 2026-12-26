@@ -4,52 +4,46 @@
 #include "signal/Signal.h"
 
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace faustlens {
 
+// Rebuilt children of the nodes in progress, on one stack instead of an allocation per node.
+struct ChildStack {
+    std::vector<SigId> Ids;
+
+    // Rebuild each child of id with go, then return use(rebuilt children).
+    template<class Go, class Use> SigId With(const Signals &s, SigId id, Go go, Use use) {
+        const size_t base = Ids.size();
+        // Read each child again because go can grow the arena.
+        for (uint32_t i = 0; i < s.Get(id).ChildCount; ++i) {
+            const SigId child = go(s.Child(id, i));
+            Ids.push_back(child);
+        }
+        const SigId result = use(std::span<const SigId>(Ids).subspan(base));
+        Ids.resize(base);
+        return result;
+    }
+};
+
 // Node receives the original id and rebuilt child ids; arena growth invalidates node references.
 template<class Node> struct Rewriter {
-    struct Carry {
-        Signals &S;
-        ValueId Saved;
-        Carry(Signals &sigs, ValueId t) : S(sigs), Saved(sigs.OriginNow) { S.OriginNow = t; }
-        ~Carry() { S.OriginNow = Saved; }
-    };
-
     Signals &S;
     Node Rebuild;
-    std::unordered_map<SigId, SigId> Done;
+    FlatMap<SigId, SigId> Done;
+    ChildStack Kids;
 
     Rewriter(Signals &sigs, Node n) : S(sigs), Rebuild(std::move(n)) {}
 
     SigId Go(SigId id) {
-        if (const auto it = Done.find(id); it != Done.end()) return it->second;
-        // Copy child ids before recursive construction can grow the arena.
-        const std::vector<SigId> old(S.Children(id).begin(), S.Children(id).end());
-
-        // Propagate source origins to all nodes created by the rewrite.
-        const Carry carry(S, S.OriginOf(id));
-
-        if (S.KindOf(id) == SigKind::Rec) {
-            const SigId g = S.OpenRec();
-            Done[id] = g;
-            std::vector<SigId> branches;
-            branches.reserve(old.size());
-            for (const SigId b : old) branches.push_back(Go(b));
-            const SigId closed = S.CloseRec(g, branches);
-            Done[id] = closed;
-            return closed;
-        }
-
-        std::vector<SigId> kids;
-        kids.reserve(old.size());
-        for (const SigId c : old) kids.push_back(Go(c));
-        const SigId r = Rebuild(id, kids);
-        Done[id] = r;
-        return r;
+        if (const SigId *done = Done.Find(id)) return *done;
+        const bool rec = S.KindOf(id) == SigKind::Rec;
+        const SigId open = rec ? S.OpenRec() : NoSig;
+        if (rec) Done[id] = open;
+        const SigId r =
+            Kids.With(S, id, [&](SigId c) { return Go(c); }, [&](std::span<const SigId> kids) { return rec ? S.CloseRec(open, kids) : Rebuild(id, kids); });
+        return Done[id] = r;
     }
 };
 

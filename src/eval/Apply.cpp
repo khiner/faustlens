@@ -99,7 +99,7 @@ BoxId Evaluator::Apply(BoxId fun, std::span<const BoxId> args, ValueId subject) 
         return seq(par(list), fun);
     }
 
-    const BoxNode c = Boxes.Get(fun);
+    const Node c = Boxes.Get(fun);
     if (c.Form == EnvClosure) return Fail(Code::EvalNotApplicable, subject, "an environment is not a function");
     const ValueId abstr = c.Payload;
     const EnvId env = c.Aux;
@@ -127,7 +127,7 @@ BoxId Evaluator::SimplifyPattern(BoxId p) {
 
 BoxId Evaluator::EvalCase(ValueId rules, EnvId env) {
     const uint64_t key = (uint64_t(rules) << 32) | env;
-    if (const auto it = PmMemo.find(key); it != PmMemo.end()) return it->second;
+    if (const BoxId *known = PmMemo.Find(key)) return *known;
 
     PMState state;
     // Limit repeated-variable equality to this pattern match.
@@ -162,7 +162,7 @@ bool Evaluator::MatchPattern(BoxId pattern, BoxId arg, EnvId &rule_env) {
 }
 
 BoxId Evaluator::MatchArgument(BoxId pm, BoxId arg, ValueId subject) {
-    const BoxNode n = Boxes.Get(pm);
+    const Node n = Boxes.Get(pm);
     PMState state = Boxes.PMStateAt(n.Aux); // Copy before appending matcher state.
     const std::vector<ValueId> rules = TermKids(n.Payload);
     const auto consumed = size_t(n.ChildCount);
@@ -318,7 +318,7 @@ BoxId Evaluator::Modulate(ValueId modulator, ValueId body, EnvId env, ValueId su
 }
 
 BoxId Evaluator::Implant(BoxId box, std::span<const std::string> path, BoxId slot, int32_t ins, BoxId circuit, bool &matched) {
-    const BoxNode n = Boxes.Get(box);
+    const Node n = Boxes.Get(box);
     const std::vector<BoxId> kids = BoxKids(box);
     const auto widget = [&](StrId label) {
         if (!PathMatchesLabel(path, LabelPath(Terms.Str(label)))) return box;
@@ -351,17 +351,17 @@ BoxId Evaluator::Implant(BoxId box, std::span<const std::string> path, BoxId slo
 
 EnvId Evaluator::SymbolicEnvironment(ValueId lambda, EnvId env) {
     const uint64_t key = (uint64_t(lambda) << 32) | env;
-    if (const auto it = SymbolicEnvs.find(key); it != SymbolicEnvs.end()) return it->second;
+    if (const EnvId *known = SymbolicEnvs.Find(key)) return *known;
     const StrId name = Terms.Get(Terms.Child(lambda, 0)).Payload;
     const EnvId inner = Envs.PushValue(env, name, BindKind::Value, Boxes.NewSlot(name));
-    SymbolicEnvs.emplace(key, inner);
+    SymbolicEnvs[key] = inner;
     return inner;
 }
 
 BoxId Evaluator::ToSymbolic(BoxId b) {
-    if (const auto it = Symbolic.find(b); it != Symbolic.end()) return it->second;
+    if (const BoxId *known = Symbolic.Find(b)) return *known;
     BoxId out = b;
-    const BoxNode n = Boxes.Get(b);
+    const Node n = Boxes.Get(b);
     switch (Boxes.KindOf(b)) {
         case BoxKind::Closure: {
             if (n.Form == EnvClosure) {

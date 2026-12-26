@@ -10,27 +10,28 @@ namespace faustlens {
 
 struct Instance;
 
-inline constexpr uint32_t Nowhere = 0xFFFFFFFFu;
+// A plan and the signals that it was lowered from.
+struct Lowered {
+    const Plan &Plan;
+    const Signals &Sigs;
+    std::span<const SigId> Roots;
+};
 
-struct Migration {
-    int Exact = 0;
-    int Shaped = 0;
-    int Fresh = 0;
-    int Resized = 0;
+// One new state field and the old field whose history it continues.
+struct FieldTransfer {
+    uint32_t Old = NoField, New = NoField;
+    bool Exact = false; // both hold the same signal
 };
 
 struct StateTransfer {
-    Migration Counts;
-    std::vector<std::pair<uint32_t, uint32_t>> Fields; // old field index, new field index
+    std::vector<FieldTransfer> Fields;
+    uint32_t Fresh = 0; // new fields that start from their initial state
 };
 
-// Match delay and scalar state off the audio thread with one source offset per Plan field.
-StateTransfer MatchState(const Plan &, std::span<const uint32_t> old_at, const Plan &, std::span<const uint32_t> new_at);
-// Copy preselected fields without allocation.
+// Match delay and scalar state by comparing signals, off the audio thread.
+// Signals computed identically match first, and then those in matching positions below the outputs.
+StateTransfer MatchState(const Lowered &from, const Lowered &to);
+// Copy matched fields without allocating.
 void TransferState(const StateTransfer &, const Instance &from, Instance &to);
-
-// Copy matched state using per-field source offsets captured at compile time.
-Migration
-Migrate(const Plan &old_plan, const Instance &from, std::span<const uint32_t> old_at, const Plan &new_plan, Instance &to, std::span<const uint32_t> new_at);
 
 } // namespace faustlens

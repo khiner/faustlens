@@ -1,5 +1,4 @@
 #include "conformance/BoxCompare.h"
-#include "query/Query.h"
 
 #include "doctest.h"
 
@@ -12,20 +11,21 @@ namespace {
 
 struct Program {
     Session S;
+    Evaluator Eval;
     BoxId Box;
 
-    explicit Program(const std::string &src, const std::string &path = "/probe.dsp") : Box(Load(S, src, path)) {}
+    explicit Program(const std::string &src, const std::string &path = "/probe.dsp") : Eval(Load(S, src, path), path), Box(Eval.Process()) {}
 
-    static BoxId Load(Session &s, const std::string &src, const std::string &path) {
+    static Session &Load(Session &s, const std::string &src, const std::string &path) {
         s.SetBuffer(path, src);
-        return s.Process(path);
+        return s;
     }
 
-    bool Ok() const { return FirstError(S).empty(); }
-    std::string Error() const { return FirstError(S); }
-    std::string Shape() const { return PrintBox({S.Boxes, S.Terms}, Box, 12); }
-    Arity Arity() const { return S.Boxes.ArityOf(Box); }
-    bool Raised(Code c) const { return faustlens::test::Raised(S, c); }
+    bool Ok() const { return Error().empty(); }
+    std::string Error() const { return FirstError(Eval.Diagnostics()); }
+    std::string Shape() const { return PrintBox({Eval.Boxes, S.Terms}, Box, 12); }
+    Arity Arity() const { return Eval.Boxes.ArityOf(Box); }
+    bool Raised(Code c) const { return faustlens::test::Raised(Eval.Diagnostics(), c); }
 };
 
 std::string Shape(const std::string &body) {
@@ -171,7 +171,7 @@ TEST_CASE("arity is checked at construction and `Error` absorbs its neighbours")
     CHECK(Accepts("process = _,_ :> _;"));
     const Program p("process = (_ : _,_) : _ : _;");
     int errors = 0;
-    for (const Diagnostic &d : p.S.Diagnostics())
+    for (const Diagnostic &d : p.Eval.Diagnostics())
         if (d.Severity == Severity::Error) ++errors;
     CHECK(errors == 1);
 }
@@ -192,7 +192,7 @@ TEST_CASE("the precision filter drops a statement and says so") {
     REQUIRE_MESSAGE(p.Ok(), p.Error());
     CHECK(p.Shape() == "Int(2)");
     bool info = false;
-    for (const Diagnostic &d : p.S.Diagnostics()) info = info || (d.Code == Code::InfoPrecisionFiltered && d.Severity == Severity::Info);
+    for (const Diagnostic &d : p.Eval.Diagnostics()) info = info || (d.Code == Code::InfoPrecisionFiltered && d.Severity == Severity::Info);
     CHECK(info);
     CHECK(!Accepts("singleprecision process = 1;"));
 }
@@ -201,35 +201,29 @@ TEST_CASE("`component` and `library` evaluate in a fresh, empty environment") {
     Session s;
     s.SetBuffer("/lib.dsp", "n = 1;\nprocess = n;\n");
     s.SetBuffer("/main.dsp", "n = 99;\nprocess = component(\"/lib.dsp\");\n");
-    const BoxId b = s.Process("/main.dsp");
-    REQUIRE(!s.Boxes.IsError(b));
-    CHECK(PrintBox({s.Boxes, s.Terms}, b, 4) == "Int(1)");
+    CHECK(ShapeOf(s, "/main.dsp") == "Int(1)");
 
     Session t;
     t.SetBuffer("/lib.dsp", "n = 1;\na = n;\n");
     t.SetBuffer("/main.dsp", "n = 99;\nprocess = library(\"/lib.dsp\").a;\n");
-    const BoxId c = t.Process("/main.dsp");
-    REQUIRE(!t.Boxes.IsError(c));
-    CHECK(PrintBox({t.Boxes, t.Terms}, c, 4) == "Int(1)");
+    CHECK(ShapeOf(t, "/main.dsp") == "Int(1)");
 }
 
 TEST_CASE("`declare name key \"v\"` is reachability-dependent") {
-    const auto has = [](const Session &s, std::string_view suffix) {
-        for (const auto &[k, v] : s.Metadata.Entries)
-            if (k.size() >= suffix.size() && k.ends_with(suffix)) return true;
-        return false;
+    const auto has = [](const Program &p, std::string_view suffix) {
+        return std::ranges::any_of(p.Eval.Metadata.Entries, [&](const auto &e) { return e.first.ends_with(suffix); });
     };
     Program const reached("declare used author \"me\";\nused = 1;\nprocess = used;");
     REQUIRE(reached.Ok());
-    CHECK(has(reached.S, "used:author"));
+    CHECK(has(reached, "used:author"));
 
     Program const unreached("declare unused author \"me\";\nunused = 1;\nprocess = 2;");
     REQUIRE(unreached.Ok());
-    CHECK(!has(unreached.S, "unused:author"));
+    CHECK(!has(unreached, "unused:author"));
 
     Program const file_level("declare author \"me\";\nprocess = 1;");
     REQUIRE(file_level.Ok());
-    CHECK(has(file_level.S, "author"));
+    CHECK(has(file_level, "author"));
 }
 
 TEST_CASE("a route with a negative input or output count is an error") {

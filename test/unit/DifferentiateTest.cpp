@@ -1,6 +1,7 @@
 #include "signal/Differentiate.h"
 #include "conformance/Sweep.h"
 #include "runtime/Executors.h"
+#include "signal/ContentHash.h"
 #include "signal/Promote.h"
 #include "signal/Simplify.h"
 
@@ -25,7 +26,7 @@ struct DerivativeFixture {
     explicit DerivativeFixture(std::string source, MathBindings math = MathBindings::LateBound) : Source("/differentiate.dsp", std::move(source), true, math) {
         REQUIRE(Source.Ok);
         SetRoots(Source.Outs);
-        Ui = Source.Ui("differentiate");
+        Ui = Source.Ui();
         for (const auto &item : Source.Prop.Ui)
             if (item.Kind == UiKind::HSlider || item.Kind == UiKind::VSlider || item.Kind == UiKind::NumEntry) Labels.emplace_back(Source.Sigs.Str(item.Label));
         std::ranges::sort(Labels);
@@ -47,14 +48,14 @@ struct DerivativeFixture {
     void Transform(bool explicit_directions = false, size_t count = 0, std::vector<double> directions = {}) {
         DifferentiateRequest request{Labels, explicit_directions, count, std::move(directions)};
         std::vector<uint64_t> hashes;
-        for (SigId root : Roots) hashes.push_back(Source.Sigs.ContentHash(root));
+        for (SigId root : Roots) hashes.push_back(ContentHasher(Source.Sigs)(root));
         Derivative = Differentiate(Source.Sigs, Roots, request, Source.Prop.Ui);
-        for (size_t i = 0; i < Roots.size(); ++i) CHECK(Source.Sigs.ContentHash(Roots[i]) == hashes[i]);
+        for (size_t i = 0; i < Roots.size(); ++i) CHECK(ContentHasher(Source.Sigs)(Roots[i]) == hashes[i]);
         REQUIRE_MESSAGE(Derivative.Ok(), Derivative.Error);
         CHECK(Source.Outs == Roots);
         Source.Outs.insert(Source.Outs.end(), Derivative.Tangents.begin(), Derivative.Tangents.end());
         Augmented = Lower();
-        const auto natures = InferNatures(Source.Sigs);
+        const auto natures = Source.Types.Natures(Source.Outs);
         for (SigId tangent : Derivative.Tangents) CHECK(natures[tangent] == Nature::Real);
     }
 };
@@ -343,7 +344,9 @@ TEST_CASE_TEMPLATE("builtin math differentiates nonlinear feedback across reset 
     DerivativeFixture f(
         "import(\"stdfaust.lib\"); drive=hslider(\"drive\",1.2,.7,2.5,.001); feedback=hslider(\"feedback\",.4,.1,.8,.001);"
         "gain=hslider(\"gain\",.6,.2,1.4,.001); mix=hslider(\"mix\",.5,.15,.85,.001);"
-        "wet=*(drive):(+~(ma.tanh:*(feedback))):ma.tanh; process(x)=gain*((1-mix)*x+mix*(x:wet));", MathBindings::Builtin);
+        "wet=*(drive):(+~(ma.tanh:*(feedback))):ma.tanh; process(x)=gain*((1-mix)*x+mix*(x:wet));",
+        MathBindings::Builtin
+    );
     f.Transform();
     FiniteDifferences<Backend>(f, {1.8, .6, .9, .7});
     const auto input{Excitation(1025)};
@@ -366,14 +369,14 @@ TEST_CASE("builtin math preserves binding requirements through folding and artif
     auto unbound{*lowered};
     unbound.RequiredMath = 0;
     CHECK(Hash(unbound) != Hash(*lowered));
-    const auto program{arm64::Program::Compile(*lowered, builtin.Ui("math"))};
+    const auto program{arm64::Program::Compile(*lowered, builtin.Ui())};
     REQUIRE(program);
     const auto decoded{arm64::Program::Decode((*program)->Encode())};
     REQUIRE(decoded);
     CHECK((*decoded)->Plan.RequiredMath == lowered->RequiredMath);
     Registry custom{Registry::Builtin()};
     custom.AddFunction("tanh", Nature::Real, {Nature::Real}, reinterpret_cast<void *>(+[](double x) { return 2 * x; }));
-    Interp plain(*original, late_bound.Ui("math"), custom);
+    Interp plain(*original, late_bound.Ui(), custom);
     plain.Init(48000);
     double value{0};
     double *output[]{&value};
@@ -384,18 +387,20 @@ TEST_CASE("builtin math preserves binding requirements through folding and artif
 #if defined(__APPLE__) && defined(__aarch64__)
         CHECK(bool(NativeCode::Publish(*decoded, *registry)) == valid);
 #endif
-        if (valid) CHECK_NOTHROW(Interp((*decoded)->Plan, builtin.Ui("math"), *registry));
-        else CHECK_THROWS_AS(Interp((*decoded)->Plan, builtin.Ui("math"), *registry), std::invalid_argument);
+        if (valid) CHECK_NOTHROW(Interp((*decoded)->Plan, builtin.Ui(), *registry));
+        else CHECK_THROWS_AS(Interp((*decoded)->Plan, builtin.Ui(), *registry), std::invalid_argument);
     }
     CHECK_FALSE(NativeCode::Publish(*decoded, Registry{}));
     unbound.RequiredMath = uint64_t{1} << 63;
-    CHECK_THROWS_AS(Interp(unbound, builtin.Ui("math")), std::invalid_argument);
+    CHECK_THROWS_AS(Interp(unbound, builtin.Ui()), std::invalid_argument);
 }
 
 TEST_CASE("builtin math requires the declared standard signature") {
     for (const char *signature : {"float tanh(int)", "int tanh(float)", "float tanh(any)", "float tanh(float,float)", "float custom(float)"}) {
         const bool binary{std::string_view(signature).find(',') != std::string_view::npos};
-        DerivativeFixture f(std::string(SingleControl) + "process=ffunction(" + signature + ",\"math.h\",\"\")(a" + (binary ? ",a" : "") + ");", MathBindings::Builtin);
+        DerivativeFixture f(
+            std::string(SingleControl) + "process=ffunction(" + signature + ",\"math.h\",\"\")(a" + (binary ? ",a" : "") + ");", MathBindings::Builtin
+        );
         CHECK(f.Primal.RequiredMath == 0);
         CHECK_FALSE(f.Primal.Foreign.empty());
     }
@@ -484,7 +489,7 @@ TEST_CASE_TEMPLATE("differentiate augmented execution preserves corresponding pr
     for (size_t i = 0; i < f.Primal.Fields.size(); ++i) {
         const auto &field = f.Primal.Fields[i];
         const auto found = std::ranges::find_if(f.Augmented.Fields, [&](const auto &other) {
-            return other.Sig == field.Sig && other.Kind == field.Kind && other.Hash == field.Hash && other.Extent == field.Extent;
+            return other.Sig == field.Sig && other.Kind == field.Kind && other.Extent == field.Extent;
         });
         REQUIRE(found != f.Augmented.Fields.end());
         const auto a = plain->FieldState(uint32_t(i)), b = augmented->FieldState(uint32_t(found - f.Augmented.Fields.begin()));
@@ -547,21 +552,23 @@ TEST_CASE_TEMPLATE("differentiate binary extended functions include both operand
 }
 
 TEST_CASE("differentiate request budgets refuse excess work with explicit errors") {
-    for (int limit = 0; limit < 4; ++limit) {
-        INFO(limit);
+    for (const DifferentiateRequest &limits : {
+             DifferentiateRequest{.MaxDirections = 0},
+             DifferentiateRequest{.MaxWorkspaceBytes = 1},
+             DifferentiateRequest{.MaxAnalysisVisits = 1},
+             DifferentiateRequest{.MaxNewNodes = 1},
+         }) {
         DerivativeFixture f(std::string(SingleControl) + "process(x)=sin(a*x):+~*(a);");
-        DifferentiateRequest request{.Controls = f.Labels};
-        if (limit == 0) request.MaxDirections = 0;
-        if (limit == 1) request.MaxWorkspaceBytes = 1;
-        if (limit == 2) request.MaxAnalysisVisits = 1;
-        if (limit == 3) request.MaxNewNodes = 1;
+        DifferentiateRequest request = limits;
+        request.Controls = f.Labels;
         const size_t nodes = f.Source.Sigs.Size();
         const auto result = Differentiate(f.Source.Sigs, f.Roots, request, f.Source.Prop.Ui);
         CHECK_FALSE(result.Ok());
         CHECK_FALSE(result.Error.empty());
         CHECK(result.Tangents.empty());
         CHECK(f.Source.Outs == f.Roots);
-        if (limit < 3) CHECK(f.Source.Sigs.Size() == nodes);
+        // Only the node limit is met while building.
+        if (request.MaxNewNodes != 1) CHECK(f.Source.Sigs.Size() == nodes);
     }
 }
 
@@ -601,7 +608,7 @@ TEST_CASE("differentiate soundfile addressing reports structural barriers") {
 
 TEST_CASE("differentiate state discriminators preserve content hashes across arena allocation orders") {
     struct Hashes {
-        std::array<uint64_t, 4> Content, Shape;
+        std::array<uint64_t, 4> Content;
         std::array<SigId, 4> Roots;
     };
     const auto construct = [](Signals &s) {
@@ -619,14 +626,9 @@ TEST_CASE("differentiate state discriminators preserve content hashes across are
         CHECK(tangent[2] != tangent[3]);
         Hashes hashes;
         hashes.Roots = tangent;
-        for (size_t j = 0; j < tangent.size(); ++j) {
-            hashes.Content[j] = s.ContentHash(tangent[j]);
-            hashes.Shape[j] = s.ShapeHash(tangent[j]);
-        }
+        for (size_t j = 0; j < tangent.size(); ++j) hashes.Content[j] = ContentHasher(s)(tangent[j]);
         CHECK(hashes.Content[0] != hashes.Content[1]);
         CHECK(hashes.Content[2] != hashes.Content[3]);
-        CHECK(hashes.Shape[0] == hashes.Shape[1]);
-        CHECK(hashes.Shape[2] == hashes.Shape[3]);
         return hashes;
     };
     Signals first, second;
@@ -634,7 +636,6 @@ TEST_CASE("differentiate state discriminators preserve content hashes across are
     const auto a = construct(first), b = construct(second);
     CHECK(a.Roots != b.Roots);
     CHECK(a.Content == b.Content);
-    CHECK(a.Shape == b.Shape);
 }
 
 TEST_CASE("differentiate state discriminators survive promotion simplification and table clamping") {
@@ -651,8 +652,9 @@ TEST_CASE("differentiate state discriminators survive promotion simplification a
         tagged[j + 2] = s.Make(SigKind::WRTbl, 0, original[j + 2], 1, {size, gen, input, zero});
     }
     std::array<uint64_t, 4> primalHashes;
-    for (size_t j = 0; j < original.size(); ++j) primalHashes[j] = s.ContentHash(original[j]);
-    const auto normalized = Normalize(s, tagged, true);
+    for (size_t j = 0; j < original.size(); ++j) primalHashes[j] = ContentHasher(s)(original[j]);
+    Types types(s);
+    const auto normalized = Normalize(s, types, tagged, true);
     REQUIRE(normalized.size() == tagged.size());
     CHECK(normalized[0] != normalized[1]);
     CHECK(normalized[2] != normalized[3]);
@@ -660,9 +662,9 @@ TEST_CASE("differentiate state discriminators survive promotion simplification a
         CHECK(s.KindOf(normalized[j]) == (j < 2 ? SigKind::Prefix : SigKind::WRTbl));
         CHECK(s.Get(normalized[j]).Aux == 1);
         CHECK(s.Get(normalized[j]).Payload == original[j]);
-        CHECK(s.ContentHash(original[j]) == primalHashes[j]);
+        CHECK(ContentHasher(s)(original[j]) == primalHashes[j]);
     }
-    const auto twice = Normalize(s, normalized, true);
+    const auto twice = Normalize(s, types, normalized, true);
     CHECK(normalized == twice);
 }
 

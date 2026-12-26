@@ -30,7 +30,6 @@ struct DifferentiationDiagnostic {
     DerivativeDiagnosticKind Kind;
     size_t Control;
     SigId Signal = NoSig;
-    ValueId Origin = NoTerm;
     std::string Reason;
 };
 struct ControlDerivativeInfo {

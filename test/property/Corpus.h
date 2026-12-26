@@ -56,7 +56,7 @@ bool IsPinnedRejection(const std::string &relative);
 // Exclude generated bug-wall.dsp from quadratic per-ref sweeps.
 bool IsGeneratedOutlier(const std::string &relative);
 
-// Run with an explicit pthread stack size for deep sanitizer checks.
+// Run the worker on several compile threads and wait for them.
 void RunPool(unsigned threads, const std::function<void()> &worker);
 
 template<class R, class T, class Body> std::vector<R> MapEach(const std::vector<T> &items, Body body) {

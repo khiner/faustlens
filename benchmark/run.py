@@ -19,6 +19,33 @@ def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def cmake_cache(build):
+    """Return the CMake cache by variable name, without the types."""
+    lines = (build / "CMakeCache.txt").read_text().splitlines()
+    pairs = (line.split("=", 1) for line in lines if "=" in line and not line.startswith(("#", "//")))
+    return {key.split(":", 1)[0]: value for key, value in pairs}
+
+
+def stripped_size(binary):
+    with tempfile.TemporaryDirectory() as directory:
+        copy = pathlib.Path(directory) / binary.name
+        shutil.copyfile(binary, copy)
+        subprocess.run(["strip", "-S", "-x", str(copy)], check=True, capture_output=True)
+        return copy.stat().st_size
+
+
+def llvm_libraries(cache):
+    """Return the pinned libfaust and the LLVM libraries it links."""
+    library = pathlib.Path(cache["FAUSTLENS_LLVM_LIBRARY"]).resolve()
+    linked = (pathlib.Path(line.strip().split(" (", 1)[0]) for line in output("otool", "-L", str(library)).splitlines()[1:])
+    return [library, *(path.resolve(strict=True) for path in linked if "LLVM" in path.name)]
+
+
 def write_report(report, path):
     collections = [key for key in ("measurements", "jit_measurements", "jit_cold_startup") if key in report]
     text = json.dumps({key: value for key, value in report.items() if key not in collections}, indent=2)[:-2]
@@ -49,16 +76,10 @@ def cold_process(command):
 
 def jit_comparison(args, report):
     binaries = {mode: args.build.resolve() / "benchmark" / ("faustlens_jit_" + mode) for mode in ("native", "llvm")}
-    cache = (args.build / "CMakeCache.txt").read_text().splitlines()
-    library = pathlib.Path(next(line.split("=", 1)[1] for line in cache if line.startswith("FAUSTLENS_LLVM_LIBRARY:FILEPATH="))).resolve()
-    dependencies = [library]
-    for line in output("otool", "-L", str(library)).splitlines()[1:]:
-        dependency = pathlib.Path(line.strip().split(" (", 1)[0])
-        if "LLVM" in dependency.name and dependency.is_file():
-            dependencies.append(dependency.resolve())
+    dependencies = llvm_libraries(cmake_cache(args.build))
     report["jit"] = {
-        "binary_sha256": {mode: hashlib.sha256(binary.read_bytes()).hexdigest() for mode, binary in binaries.items()},
-        "library_sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in dependencies},
+        "binary_sha256": {mode: digest(binary) for mode, binary in binaries.items()},
+        "library_sha256": {str(path): digest(path) for path in dependencies},
         "library_bytes": {str(path): path.stat().st_size for path in dependencies},
         "binary_bytes": {mode: binary.stat().st_size for mode, binary in binaries.items()},
         "uncached_compilations_after_first": 11, "instance_creations": 11, "cache_hits": 11,
@@ -79,7 +100,7 @@ def jit_comparison(args, report):
             raise ValueError("LLVM baseline source mismatch")
         report["jit"]["reused_llvm"] = {
             "report": args.jit_baseline.name, "utc": baseline["utc"],
-            "sha256": hashlib.sha256(args.jit_baseline.read_bytes()).hexdigest(),
+            "sha256": digest(args.jit_baseline),
         }
     report["jit_measurements"] = []
     report["jit_cold_startup"] = []
@@ -125,8 +146,7 @@ def main():
         for mode in ("native", "llvm"):
             if not (build / "benchmark" / ("faustlens_jit_" + mode)).is_file():
                 parser.error("build the optional JIT benchmarks with FAUSTLENS_LLVM_LIBRARY; see benchmark/README.md")
-    cache = dict(line.split("=", 1) for line in (build / "CMakeCache.txt").read_text().splitlines() if "=" in line and not line.startswith(("#", "//")))
-    compiler = cache["CMAKE_CXX_COMPILER:STRING"]
+    cache = cmake_cache(build)
     source_digest = hashlib.sha256()
     for name in sorted(output("git", "ls-files", "--cached", "--others", "--exclude-standard").splitlines()):
         source = ROOT / name
@@ -138,30 +158,22 @@ def main():
         "source_tree_sha256": source_digest.hexdigest(),
         "faust_revision": output("git", "-C", "lib/faust", "rev-parse", "HEAD"),
         "libraries_revision": output("git", "-C", "lib/faust/libraries", "rev-parse", "HEAD"),
-        "compiler": output(compiler, "--version"),
+        "compiler": output(cache["CMAKE_CXX_COMPILER"], "--version"),
         "platform": platform.platform(),
         "hardware": output("sysctl", "-n", "machdep.cpu.brand_string"),
-        "build_type": cache["CMAKE_BUILD_TYPE:STRING"],
+        "build_type": cache["CMAKE_BUILD_TYPE"],
         "build_flags": {key: value for key, value in cache.items() if key.startswith("CMAKE_CXX_FLAGS")},
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "binary_sha256": digest(binary),
         "sample_rate": 48000,
         "render_batches": 9,
         "render_warmup_ms": 100,
         "thread_qos": "user-initiated" if platform.system() == "Darwin" else "default",
         "native_compilations": 11,
-        "source_sha256": {name: hashlib.sha256((ROOT / "benchmark/dsp" / (name + ".dsp")).read_bytes()).hexdigest() for name in args.cases},
+        "source_sha256": {name: digest(ROOT / "benchmark/dsp" / (name + ".dsp")) for name in args.cases},
         "measurements": [],
         "compilation_scaling": [],
+        "stripped_footprint_bytes": {mode: stripped_size(build / "benchmark" / ("faustlens_footprint_" + mode)) for mode in ("interp", "native")},
     }
-    with tempfile.TemporaryDirectory() as directory:
-        sizes = {}
-        for backend in ("interp", "native"):
-            original = build / "benchmark" / ("faustlens_footprint_" + backend)
-            copy = pathlib.Path(directory) / original.name
-            shutil.copyfile(original, copy)
-            subprocess.run(["strip", "-S", "-x", str(copy)], check=True, capture_output=True)
-            sizes[backend] = copy.stat().st_size
-        report["stripped_footprint_bytes"] = sizes
     for count in (1000, 10000):
         for shape in ("chain", "wide", "math"):
             result = json.loads(output(str(build / "benchmark/faustlens_compile"), str(count), shape))
