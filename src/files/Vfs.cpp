@@ -55,7 +55,8 @@ std::optional<Resolved> Vfs::Resolve(std::string_view spec, std::string_view imp
     // Resolve relative to each importer independently of earlier imports.
     if (!importing_file.empty()) {
         const auto dir = std::filesystem::path(importing_file).parent_path();
-        if (!dir.empty()) {
+        // A bare name is in the current directory, unless it names an embedded library.
+        if (!dir.empty() || !Embedded.contains(importing_file)) {
             const auto candidate = dir / s;
             if (auto r = buffered(candidate.string())) return r;
             if (auto r = TryDisk(candidate)) {

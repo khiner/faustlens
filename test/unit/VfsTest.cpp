@@ -70,6 +70,23 @@ TEST_CASE("the importing file's own directory comes before the search path") {
     CHECK(from_search->Text == "shared = 2;\n");
 }
 
+TEST_CASE("a bare file name is in the current directory, but an embedded library is not") {
+    const TempDir dir("faustlens_vfs_bare");
+    dir.Write("neighbor.lib", "x = 1;\n");
+    dir.Write("maths.lib", "PI = 3;\n");
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(dir.Path);
+    const Vfs vfs;
+    const auto neighbor = vfs.Resolve("neighbor.lib", "main.dsp"), maths = vfs.Resolve("maths.lib", "filters.lib");
+    std::filesystem::current_path(previous);
+
+    REQUIRE(neighbor.has_value());
+    CHECK(neighbor->Origin == Origin::ImportingDirectory);
+    CHECK(neighbor->Key == (dir.Path / "neighbor.lib").string());
+    REQUIRE(maths.has_value());
+    CHECK(maths->Origin == Origin::EmbeddedStdlib);
+}
+
 TEST_CASE("a failed resolution is retried when the file appears") {
     const TempDir dir("faustlens_vfs_retry");
     Vfs vfs;
