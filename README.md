@@ -48,7 +48,7 @@ ninja -C build
 build/cli/faustlens-compile program.dsp -o program.f64
 ```
 
-Add import directories with `-I`.
+Add import directories with `-I`. Compile a definition other than `process` with `-pn name`.
 The `.f64` file contains the compiled program. Load it with `arm64::Program::Decode`.
 It contains machine code, so only load files you trust.
 
@@ -86,7 +86,8 @@ if (!dsp) throw std::runtime_error(dsp.error());
 - After an edit, keep the `Session` and create a new `Graph`.
   If `session.Unchanged(graph.Evaluation.Inputs)` is true, the program is the same.
 - Use `CompileThread` to compile off the main thread. The default stack is too small for some programs.
-- Use `NativeCode::Publish` and `Native::Create` to create several instances of one program.
+- Use `Instance::Clone` to create several instances of one program, such as the voices of a synthesizer.
+- Pass a name as the last argument of `Graph` to compile a definition other than `process`, such as the `effect` of a synthesizer.
 - macOS requires the `allow-jit` entitlement to run generated code. `faustlens_sign_jit` adds it.
   Set `FAUSTLENS_SIGN_IDENTITY` to sign a release.
 

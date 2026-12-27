@@ -17,9 +17,11 @@ struct Interp final : Instance {
     std::vector<Scalar> Regs;
 
     Interp(const faustlens::Plan &, const UiNode &, const faustlens::Registry & = Registry::Builtin());
+    std::unique_ptr<Instance> Clone() const override { return std::unique_ptr<Interp>(new Interp(*this)); }
     Code &Band(Band b) { return Bands[size_t(b)]; }
 
 private:
+    Interp(const Interp &) = default;
     void Execute(bool initialize, int32_t, const double *const *, double *const *) override;
     void Prepare(Code &, std::span<const Instr>);
     void Specialize();

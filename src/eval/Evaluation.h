@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,8 +21,8 @@ struct MetaSet {
 
 struct Evaluation {
     Circuits Circuits;
-    CircuitId Process = NoCircuit;
-    ScopeId Root = NoScope; // the scope of the body of the root file's process
+    CircuitId Process = NoCircuit; // of the root definition, which is the root file's process unless Evaluate was given another name
+    ScopeId Root = NoScope; // the scope of the body of the root definition
 
     // What each expression evaluated to in each scope that reached it.
     // NoCircuit for an error, or for a function that nothing gave its arguments.
@@ -43,8 +44,8 @@ struct Evaluation {
     std::vector<Diagnostic> Diagnostics(Session &) const;
 };
 
-// Evaluate the root file's process.
+// Evaluate the root file's process, or the definition that `root` names, as the reference's -pn option does.
 // AddNormalForm enables sum normalization in constant simplification, which the reference's FAUST_SIG_NO_NORM turns off.
-Evaluation Evaluate(Session &, const std::string &path, bool add_normal_form = true);
+Evaluation Evaluate(Session &, const std::string &path, bool add_normal_form = true, std::string_view root = "process");
 
 } // namespace faustlens

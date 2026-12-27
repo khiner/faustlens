@@ -155,6 +155,30 @@ TEST_CASE_TEMPLATE("executors share control and lifecycle behavior", Backend, FA
     CHECK(Play(*dsp, 1, in) == Samples{{0}});
 }
 
+TEST_CASE_TEMPLATE("a clone continues from the same state and then runs on its own", Backend, FAUSTLENS_TEST_EXECUTORS) {
+    Planned f("process = (+(hslider(\"step\",1,0,10,1)) ~ _), rdtable(4, +(1)~_, int(_)%4), (_ : @(3));");
+    auto dsp = MakeExecutor<Backend>(f.Plan, f.Ui);
+    dsp->Init(96000);
+    const auto labels = dsp->ControlsOfKind(UiKind::HSlider);
+    REQUIRE(labels.size() == 1);
+    dsp->SetControl(labels[0], 2);
+    const Samples in{{0, 1, 2, 3}, {5, 6, 7, 8}};
+    CHECK(Play(*dsp, 4, in) == Samples{{2, 4, 6, 8}, {1, 2, 3, 4}, {0, 0, 0, 5}});
+
+    auto clone = dsp->Clone();
+    CHECK(clone->SampleRate == 96000);
+    CHECK(clone->Control(labels[0]) == 2);
+    const Samples next{{10, 12, 14, 16}, {1, 2, 3, 4}, {6, 7, 8, 5}};
+    CHECK(Play(*clone, 4, in) == next);
+    CHECK(Play(*dsp, 4, in) == next);
+
+    clone->SetControl(labels[0], 3);
+    CHECK(dsp->Control(labels[0]) == 2);
+    CHECK(Play(*clone, 2) == Samples{{19, 22}, {1, 1}, {6, 7}});
+    dsp.reset();
+    CHECK(Play(*clone, 2) == Samples{{25, 28}, {1, 1}, {8, 0}});
+}
+
 TEST_CASE_TEMPLATE("executors expose sample rate and actual block size to every band", Backend, FAUSTLENS_TEST_EXECUTORS) {
     Planned f("process = fconstant(int fSamplingFreq, \"math.h\"), fvariable(int count, \"math.h\");");
     auto dsp = MakeExecutor<Backend>(f.Plan, f.Ui);

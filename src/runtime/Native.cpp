@@ -79,6 +79,8 @@ std::unique_ptr<Native> Native::Create(std::shared_ptr<const NativeCode> code) {
     return std::unique_ptr<Native>(new Native(std::move(code)));
 }
 
+std::unique_ptr<Instance> Native::Clone() const { return std::unique_ptr<Native>(new Native(*this)); }
+
 std::expected<std::unique_ptr<Native>, std::string> Native::Compile(const faustlens::Plan &p, const UiNode &ui, const faustlens::Registry &reg) {
     return arm64::Program::Compile(p, ui).and_then([&](auto program) { return NativeCode::Publish(std::move(program), reg); }).transform([](auto code) {
         return Create(std::move(code));

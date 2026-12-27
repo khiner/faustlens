@@ -7,7 +7,7 @@
 namespace faustlens {
 
 Instance::Instance(const faustlens::Plan &p, const UiNode &ui, const faustlens::Registry &reg, const InstanceLayout *layout)
-    : OwnedLayout(layout ? nullptr : std::make_unique<InstanceLayout>(p)), Layout(layout ? *layout : *OwnedLayout), Plan(p), Registry(reg),
+    : OwnedLayout(layout ? nullptr : std::make_shared<InstanceLayout>(p)), Layout(layout ? *layout : *OwnedLayout), Plan(p), Registry(reg),
       Values(Registers.Persistent.size()), State(Layout.StateSize) {
     if (auto error{reg.CheckMath(p.RequiredMath)}; !error.empty()) throw std::invalid_argument(error);
     Symbol.assign(p.Foreign.size(), nullptr);

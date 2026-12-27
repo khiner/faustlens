@@ -104,10 +104,12 @@ Native code and the interpreter share one `Instance` interface, state layout, an
 - `Init` fills tables, resets controls, and clears state. Call it before `Compute`.
 - `Compute` runs the block instructions once, then the sample instructions for each frame.
 - Create and destroy instances off the audio thread.
+- `Clone` returns another instance that shares the compiled program and starts from a copy of the state.
 - Controls and meters can be read and written from another thread.
 - FaustLens does not read audio files. The application provides a `SoundfileReader` that decodes them.
 - MIDI, OSC, and polyphony are handled by the application, as with the Faust compiler.
   `UiNode::Meta` contains the `[midi:…]` and `[osc:…]` settings of each control, and `Evaluation::Metadata` contains `declare options`.
+  FaustEditor plays notes and sets controls from MIDI this way.
 - The `Registry` binds foreign functions and variables. It must outlive the code that uses it.
 
 ### Keeping state

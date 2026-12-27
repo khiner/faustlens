@@ -9,7 +9,8 @@ namespace faustlens {
 
 // Every pool starts empty, so the graph depends only on the evaluation's Inputs and the arguments.
 struct Graph {
-    Graph(Session &, const std::string &path, bool add_normal_form = true, MathBindings = MathBindings::LateBound);
+    // Compile the root file's process, or the definition that `root` names.
+    Graph(Session &, const std::string &path, bool add_normal_form = true, MathBindings = MathBindings::LateBound, std::string_view root = "process");
 
     Evaluation Evaluation;
     Signals Sigs;

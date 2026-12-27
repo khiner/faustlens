@@ -9,18 +9,20 @@
 using namespace faustlens;
 
 int main(int argc, char **argv) {
-    constexpr auto usage = "Usage: faustlens-compile [-I directory] source.dsp -o output.f64";
+    constexpr auto usage = "Usage: faustlens-compile [-I directory] [-pn name] source.dsp -o output.f64";
     try {
         Session session;
         std::filesystem::path input, output;
+        std::string root = "process";
         for (int k = 1; k < argc; ++k) {
             const std::string_view arg = argv[k];
             if (arg == "--help" || arg == "-h") {
                 std::cout << usage << '\n';
                 return 0;
             }
-            if ((arg == "-o" || arg == "-I") && k + 1 < argc) {
+            if ((arg == "-o" || arg == "-I" || arg == "-pn") && k + 1 < argc) {
                 if (arg == "-o") output = argv[++k];
+                else if (arg == "-pn") root = argv[++k];
                 else session.AddSearchPath(argv[++k]);
             } else if (arg.starts_with('-') || !input.empty()) throw std::runtime_error("Invalid argument: " + std::string(arg));
             else input = arg;
@@ -29,7 +31,7 @@ int main(int argc, char **argv) {
         input = std::filesystem::weakly_canonical(input);
         if (input == std::filesystem::weakly_canonical(output) || (std::filesystem::exists(output) && std::filesystem::equivalent(input, output)))
             throw std::runtime_error("Input and output paths must differ");
-        const Graph graph(session, input.string());
+        const Graph graph(session, input.string(), true, MathBindings::LateBound, root);
         bool errors = !graph.Ok;
         for (const auto &d : graph.Diagnostics(session)) {
             std::cerr << CodeName(d.Code) << ": " << d.Payload << '\n';

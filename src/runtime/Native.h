@@ -31,11 +31,13 @@ public:
     static std::expected<std::unique_ptr<Native>, std::string>
     Compile(const faustlens::Plan &, const UiNode &, const faustlens::Registry & = Registry::Builtin());
     static std::unique_ptr<Native> Create(std::shared_ptr<const NativeCode>);
+    std::unique_ptr<Instance> Clone() const override;
     const NativeCode &CompiledCode() const { return *Code; }
     size_t CodeBytes() const { return Code->CodeBytes(); }
 
 private:
     explicit Native(std::shared_ptr<const NativeCode>);
+    Native(const Native &) = default;
     std::vector<Scalar> Scratch;
     std::shared_ptr<const NativeCode> Code;
     void Execute(bool initialize, int32_t, const double *const *, double *const *) override;

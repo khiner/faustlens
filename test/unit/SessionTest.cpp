@@ -29,6 +29,31 @@ bool Declares(const Graph &g, std::string_view key) {
 
 } // namespace
 
+TEST_CASE("a definition other than process compiles by name") {
+    Session s;
+    s.SetBuffer("/lib.lib", "wide = _ <: _, _;\n");
+    s.SetBuffer("/named.dsp", "import(\"/lib.lib\");\nprocess = 1;\neffect = _, _ : + : *(0.5);\n");
+    const auto named = [&](const char *path, const char *name) { return Graph(s, path, true, MathBindings::LateBound, name); };
+    CHECK(Graph(s, "/named.dsp").Arity.Ins == 0);
+    const Graph effect = named("/named.dsp", "effect");
+    CHECK(effect.Ok);
+    CHECK(effect.Arity.Ins == 2);
+    CHECK(effect.Arity.Outs == 1);
+    // A name that an import defines, and a file without a process.
+    CHECK(named("/named.dsp", "wide").Arity.Outs == 2);
+    CHECK(named("/lib.lib", "wide").Ok);
+    CHECK_FALSE(Graph(s, "/lib.lib").Ok);
+
+    const Graph missing = named("/named.dsp", "other");
+    CHECK_FALSE(missing.Ok);
+    REQUIRE(missing.Evaluation.Diags.size() == 1);
+    CHECK(missing.Evaluation.Diags[0].Code == Code::EvalUnboundName);
+    // A component is still the process of its file.
+    s.SetBuffer("/uses.dsp", "effect = component(\"/named.dsp\"), 2;\n");
+    const Evaluation uses = Evaluate(s, "/uses.dsp", true, "effect");
+    CHECK(PrintCircuit(uses.Circuits, uses.Process) == "Par[Int(1) Int(2)]");
+}
+
 TEST_CASE("an edit to any file a program reads changes the next compile") {
     Session s = Workspace();
     CHECK(ShapeOf(s, "/main.dsp") == "Par[Int(2) Par[Int(3) Int(5)]]");

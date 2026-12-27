@@ -83,16 +83,16 @@ std::vector<Diagnostic> Evaluation::Diagnostics(Session &session) const {
     return all;
 }
 
-Evaluation Evaluate(Session &session, const std::string &path, bool add_normal_form) {
-    Evaluator evaluator{session, path, add_normal_form};
+Evaluation Evaluate(Session &session, const std::string &path, bool add_normal_form, std::string_view root) {
+    Evaluator evaluator{session, path, add_normal_form, root};
     evaluator.Run();
     return std::move(evaluator);
 }
 
-Evaluator::Evaluator(faustlens::Session &s, std::string path, bool add_normal_form)
+Evaluator::Evaluator(faustlens::Session &s, std::string path, bool add_normal_form, std::string_view root)
     // The space makes the letrec name unavailable in source syntax.
-    : Session(s), Terms(s.Terms), Path(std::move(path)), ProcessName(Terms.InternStr("process")), LetrecBody(Terms.InternStr(" LETRECBODY")),
-      LetrecName(Terms.MakeLeaf(Kind::Ident, LetrecBody)), AddNormalForm(add_normal_form) {
+    : Session(s), Terms(s.Terms), Path(std::move(path)), ProcessName(Terms.InternStr("process")), RootName(Terms.InternStr(root)),
+      LetrecBody(Terms.InternStr(" LETRECBODY")), LetrecName(Terms.MakeLeaf(Kind::Ident, LetrecBody)), AddNormalForm(add_normal_form) {
     ConstProp.Constants = true;
 }
 
@@ -106,7 +106,7 @@ Evaluator::Result Evaluator::Fail(Code code, std::string payload) {
 }
 
 void Evaluator::Run() {
-    const uint64_t root = Key(Terms.MakeLeaf(Kind::Ident, ProcessName), Layer(Path).value_or(NoScope));
+    const uint64_t root = Key(Terms.MakeLeaf(Kind::Ident, RootName), Layer(Path).value_or(NoScope));
     // Add the filename before evaluation so failures retain it and explicit declarations remain first.
     const std::string_view file = Basename(Path);
     if (!std::ranges::contains(Metadata.Entries, "name", [](const auto &e) { return e.first; })) {

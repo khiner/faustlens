@@ -4,8 +4,8 @@
 
 namespace faustlens {
 
-Graph::Graph(Session &s, const std::string &path, bool add_normal_form, MathBindings math)
-    : Evaluation(Evaluate(s, path, add_normal_form)), Prop(Evaluation.Circuits, Sigs, math) {
+Graph::Graph(Session &s, const std::string &path, bool add_normal_form, MathBindings math, std::string_view root)
+    : Evaluation(Evaluate(s, path, add_normal_form, root)), Prop(Evaluation.Circuits, Sigs, math) {
     if (Evaluation.Process == NoCircuit) return;
     Arity = Evaluation.Circuits.ArityOf(Evaluation.Process);
     if (Arity.Outs == 0) {

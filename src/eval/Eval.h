@@ -57,7 +57,7 @@ struct Evaluator : Evaluation {
     Scopes Scopes;
     Functions Functions;
 
-    Evaluator(faustlens::Session &, std::string path, bool add_normal_form = true);
+    Evaluator(faustlens::Session &, std::string path, bool add_normal_form = true, std::string_view root = "process");
     Evaluator(const Evaluator &) = delete;
     Evaluator &operator=(const Evaluator &) = delete;
 
@@ -102,7 +102,8 @@ struct Evaluator : Evaluation {
     ValueId SubjectNow = NoTerm; // the term being evaluated, which errors are about
     uint64_t KeyNow = 0; // of the evaluation whose scope inside is not known yet, or 0 inside a pattern
 
-    StrId ProcessName = 0, LetrecBody = 0;
+    // A component is the process of its file. The root definition is process unless Evaluate was given another name.
+    StrId ProcessName = 0, RootName = 0, LetrecBody = 0;
     ValueId LetrecName = NoTerm;
 
     // Raise errors about a term until the end of a block.

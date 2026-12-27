@@ -16,7 +16,7 @@ inline void WriteUi(Scalar &s, double value) { std::atomic_ref<double>(s.D).stor
 
 struct Instance {
 private:
-    std::unique_ptr<const InstanceLayout> OwnedLayout;
+    std::shared_ptr<const InstanceLayout> OwnedLayout;
     const InstanceLayout &Layout;
 
 public:
@@ -45,8 +45,9 @@ public:
     // A supplied layout must describe this Plan.
     Instance(const faustlens::Plan &, const UiNode &, const faustlens::Registry & = Registry::Builtin(), const InstanceLayout * = nullptr);
     virtual ~Instance() = default;
-    Instance(const Instance &) = delete;
     Instance &operator=(const Instance &) = delete;
+    // Return another instance of the same compiled program, with a copy of this one's state, controls and soundfiles.
+    virtual std::unique_ptr<Instance> Clone() const = 0;
 
     void Constants(double sample_rate);
     void ResetControls();
@@ -65,6 +66,7 @@ public:
     int32_t Outputs() const { return Plan.Outputs; }
 
 protected:
+    Instance(const Instance &) = default;
     virtual void Execute(bool initialize, int32_t frames, const double *const *in, double *const *out) = 0;
 };
 
