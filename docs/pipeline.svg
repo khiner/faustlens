@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 876 626" width="876" height="626" role="img" aria-labelledby="title desc">
+<title id="title">How Faust and FaustLens compile a program</title>
+<desc id="desc">Faust: text, box, evaluated box, signal, FIR, target language, machine code, with a schema made from the evaluated box and drawn as an SVG file. FaustLens: text, term, circuit, signal, plan, then ARM64 code or an interpreter. A diagram is made from the term and the circuit, arranged as a layout, and drawn on screen. An edit to the diagram is spliced back into the text.</desc>
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; text-anchor: middle; }
+.panel { fill: #808080; fill-opacity: .09; }
+.head { font-size: 17px; font-weight: 600; fill: #737d88; }
+.lens-key { fill: #2f81f7; }
+.edit-key { fill: #9a6cf0; }
+.name { font-size: 14px; font-weight: 600; fill: #fff; }
+.sub { font-size: 11.5px; fill: #fff; fill-opacity: .88; }
+.step { font-size: 12.5px; fill: #737d88; }
+.start { text-anchor: start; }
+.loop-step { fill: #9a6cf0; font-weight: 600; }
+.faust rect { fill: #59636e; }
+.lens rect { fill: #0969da; }
+.edit rect { fill: #8250df; }
+path.flow, path.loop { fill: none; stroke: #737d88; stroke-width: 1.6; }
+path.loop { stroke: #9a6cf0; stroke-width: 2.2; }
+</style>
+<defs>
+<marker id="flow" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L8 4L0 8z" fill="#737d88"/></marker>
+<marker id="loop" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L8 4L0 8z" fill="#9a6cf0"/></marker>
+</defs>
+<rect class="panel" x="6" y="6" width="352" height="614" rx="12"/><rect class="panel" x="370" y="6" width="500" height="614" rx="12"/>
+<text class="head start" x="24" y="42">Faust</text><text class="head start" x="406" y="42"><tspan class="lens-key">FaustLens</tspan> with <tspan class="edit-key">FaustEditor</tspan></text>
+<g class="faust"><rect x="24" y="66" width="184" height="46" rx="8"/><text class="name" x="116" y="86">Text</text><text class="sub" x="116" y="102">source</text></g>
+<g class="faust"><rect x="24" y="148" width="184" height="46" rx="8"/><text class="name" x="116" y="168">Box</text><text class="sub" x="116" y="184">syntax tree</text></g>
+<g class="faust"><rect x="24" y="230" width="184" height="46" rx="8"/><text class="name" x="116" y="250">Box</text><text class="sub" x="116" y="266">block diagram</text></g>
+<g class="faust"><rect x="24" y="312" width="184" height="46" rx="8"/><text class="name" x="116" y="332">Signal</text><text class="sub" x="116" y="348">operations</text></g>
+<g class="faust"><rect x="24" y="394" width="184" height="46" rx="8"/><text class="name" x="116" y="414">FIR</text><text class="sub" x="116" y="430">statements</text></g>
+<g class="faust"><rect x="24" y="476" width="184" height="46" rx="8"/><text class="name" x="116" y="496">Target language</text><text class="sub" x="116" y="512">C++, LLVM, WebAssembly, …</text></g>
+<g class="faust"><rect x="24" y="558" width="184" height="46" rx="8"/><text class="name" x="116" y="586">Machine code</text></g>
+<path class="flow" d="M116 112V141" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="134">parse</text>
+<path class="flow" d="M116 194V223" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="216">evaluate</text>
+<path class="flow" d="M116 276V305" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="298">propagate</text>
+<path class="flow" d="M116 358V387" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="380">generate</text>
+<path class="flow" d="M116 440V469" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="462">translate</text>
+<path class="flow" d="M116 522V551" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="126" y="544">compile</text>
+<g class="faust"><rect x="240" y="230" width="104" height="128" rx="8"/><text class="name" x="292" y="291">Schema</text><text class="sub" x="292" y="307">parts + positions</text></g>
+<g class="faust"><rect x="240" y="394" width="104" height="46" rx="8"/><text class="name" x="292" y="414">SVG</text><text class="sub" x="292" y="430">file</text></g>
+<path class="flow" d="M208 253H233" marker-end="url(#flow)"/>
+<path class="flow" d="M292 358V387" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="302" y="380">draw</text>
+<g class="lens"><rect x="406" y="66" width="184" height="46" rx="8"/><text class="name" x="498" y="86">Text</text><text class="sub" x="498" y="102">source</text></g>
+<g class="lens"><rect x="406" y="148" width="184" height="46" rx="8"/><text class="name" x="498" y="168">Term</text><text class="sub" x="498" y="184">syntax tree + positions</text></g>
+<g class="lens"><rect x="406" y="230" width="184" height="46" rx="8"/><text class="name" x="498" y="250">Circuit</text><text class="sub" x="498" y="266">block diagram</text></g>
+<g class="lens"><rect x="406" y="312" width="184" height="46" rx="8"/><text class="name" x="498" y="332">Signal</text><text class="sub" x="498" y="348">operations</text></g>
+<g class="lens"><rect x="406" y="394" width="184" height="46" rx="8"/><text class="name" x="498" y="414">Plan</text><text class="sub" x="498" y="430">instructions</text></g>
+<g class="lens"><rect x="406" y="558" width="184" height="46" rx="8"/><text class="name" x="498" y="586">ARM64 code</text></g>
+<path class="flow" d="M498 112V141" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="508" y="134">parse</text>
+<path class="flow" d="M498 194V223" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="508" y="216">evaluate</text>
+<path class="flow" d="M498 276V305" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="508" y="298">propagate</text>
+<path class="flow" d="M498 358V387" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="508" y="380">lower</text>
+<path class="flow" d="M498 440V551" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="508" y="503">emit</text>
+<g class="lens"><rect x="694" y="558" width="152" height="46" rx="8"/><text class="name" x="770" y="586">Interpreter</text></g>
+<path class="flow" d="M590 417H634Q642 417 642 425V573Q642 581 650 581H687" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="652" y="503">run</text>
+<g class="edit"><rect x="694" y="230" width="152" height="46" rx="8"/><text class="name" x="770" y="250">Diagram</text><text class="sub" x="770" y="266">parts + source</text></g>
+<g class="edit"><rect x="694" y="312" width="152" height="46" rx="8"/><text class="name" x="770" y="332">Layout</text><text class="sub" x="770" y="348">positions + wires</text></g>
+<g class="edit"><rect x="694" y="394" width="152" height="46" rx="8"/><text class="name" x="770" y="422">Screen</text></g>
+<g class="lens"><rect x="694" y="66" width="152" height="46" rx="8"/><text class="name" x="770" y="86">Edit</text><text class="sub" x="770" y="102">replaces an expression</text></g>
+<path class="flow" d="M770 276V305" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="780" y="298">arrange</text>
+<path class="flow" d="M770 358V387" marker-end="url(#flow)"/>
+<text class="step flow-step start" x="780" y="380">draw</text>
+<path class="flow" d="M590 253H687" marker-end="url(#flow)"/>
+<path class="flow" d="M590 171H734Q742 171 742 179V223" marker-end="url(#flow)"/>
+<path class="loop" d="M804 230V119" marker-end="url(#loop)"/>
+<text class="step loop-step start" x="814" y="175">edit</text>
+<path class="loop" d="M694 89H597" marker-end="url(#loop)"/>
+<text class="step loop-step middle" x="642" y="82">splice</text>
+</svg>
