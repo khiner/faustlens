@@ -160,3 +160,66 @@ TEST_CASE("a file's process can be written in a file it imports") {
     CHECK(Text(*body) == "_ : _");
     CHECK_FALSE(DefinitionOf(s, "/none.dsp", "process"));
 }
+
+TEST_CASE("the names at a place are those in scope there, and after a qualifier the members of what the qualifier names") {
+    const Files files{
+        {"/m.dsp",
+         "import(\"/l.lib\");\ngain(x) = *(x);\nf(a, b) = par(i, 2, ((#a# : g) letrec { 'r = r; })) with { g = b; h(c) = c; };\nprocess = f(1, 2);\n"
+         "fx = library(\"/k.lib\");\nmine = fx;\nenv = environment { one = 1; two(x) = x; };\n"},
+        {"/l.lib", "gain = 2;\nimported = _;\n"},
+        {"/k.lib", "import(\"/l.lib\");\nsub = library(\"/l.lib\");\nlp(N, fc) = _;\nhp = _;\ninner = environment { deep = 1; };\nalso = inner;\n"},
+    };
+    using List = std::vector<std::string>;
+    const auto names = [&](std::string_view qualifier) {
+        Session s;
+        List all = NamesAt(s, Marked(s, files), qualifier);
+        // Every place has the keywords, and those written as calls have their parameters.
+        if (qualifier.empty()) CHECK(std::ranges::contains(all, "sin"));
+        if (qualifier.empty()) CHECK(std::ranges::contains(all, "hslider(\"label\", init, min, max, step)"));
+        std::erase_if(all, [](const std::string &name) {
+            return std::ranges::contains(Keywords(), std::string_view(name).substr(0, name.find('(')), &Spelling::Text);
+        });
+        return all;
+    };
+    // The file's own `gain` is nearer than the one it imports, and the parameters of other functions are out of scope.
+    CHECK(names("") == List{"a", "b", "env", "f(a, b)", "fx", "g", "gain(x)", "h(c)", "i", "imported", "mine", "process", "r"});
+    CHECK(names("fx") == List{"also", "gain", "hp", "imported", "inner", "lp(N, fc)", "sub"});
+    CHECK(names("mine") == names("fx"));
+    // `inner` is only a member of the library, and `also` is defined as it.
+    CHECK(names("fx.inner") == List{"deep"});
+    CHECK(names("fx.also") == List{"deep"});
+    CHECK(names("env") == List{"one", "two(x)"});
+    CHECK(names("nothing").empty());
+    CHECK(names("gain").empty());
+    CHECK(names("fx.nothing").empty());
+
+    // The members of each name in scope, without what its file imports and without the libraries that it names.
+    Session s;
+    const Place at = Marked(s, files);
+    CHECK(
+        MembersAt(s, at) ==
+        List{"fx.also", "mine.also", "fx.hp", "mine.hp", "fx.inner", "mine.inner", "fx.lp(N, fc)", "mine.lp(N, fc)", "env.one", "env.two(x)"}
+    );
+
+    const auto undefined = [&](std::string_view text) {
+        List out;
+        for (const Span &span : UndefinedIn(s, at, text)) out.emplace_back(text.substr(span.Begin, span.End - span.Begin));
+        return out;
+    };
+    CHECK(undefined("a : g : gain(i) : fx.hp : r : imported").empty());
+    CHECK(undefined("nope : fx.nope : nofx.hp") == List{"nope", "fx.nope", "nofx"});
+    // The text binds names of its own, and a pattern uses none.
+    CHECK(undefined("\\(q).(q + z)") == List{"z"});
+    CHECK(undefined("t : u with { t = a; v(w) = w; }") == List{"u"});
+    CHECK(undefined("case { (k) => k + w; }") == List{"w"});
+    CHECK(undefined("par(j, 2, j + i)").empty());
+    CHECK(undefined("a : (").empty());
+}
+
+TEST_CASE("text written for a place does not see what the expression at that place defines") {
+    Session s;
+    const Place at = Marked(s, {{"/m.dsp", "process = _ : (#own with { own = _; }#);\n"}});
+    CHECK_FALSE(std::ranges::contains(NamesAt(s, at), "own"));
+    CHECK(UndefinedIn(s, at, "own").size() == 1);
+    CHECK(UndefinedIn(s, at, "own with { own = _; }").empty());
+}

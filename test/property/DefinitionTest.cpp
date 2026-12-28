@@ -4,9 +4,11 @@
 #include "eval/Expand.h"
 #include "property/Corpus.h"
 #include "syntax/Edit.h"
+#include "syntax/Parser.h"
 
 #include "doctest.h"
 
+#include <algorithm>
 #include <format>
 #include <optional>
 #include <string>
@@ -161,4 +163,64 @@ TEST_CASE("evaluation records the scope inside every stage, and the result of wh
     MESSAGE(total.Programs, " programs, ", total.Stages, " stages, ", total.Inside, " opened");
     CHECK(total.Programs > 100);
     CHECK(total.Inside > 3000);
+}
+
+namespace {
+
+struct Retyped {
+    size_t Stages = 0, Names = 0, Undefined = 0;
+    std::string Failure;
+};
+
+// Write sampled expressions again in their places, and compare the names that are undefined there with those that the file leaves undefined under them.
+Retyped Retype(const CorpusFile &file) {
+    Retyped out;
+    Session s;
+    s.AddSearchPath(file.Path.parent_path());
+    s.SetBuffer(file.Path.string(), file.Text);
+    const ParsedFile &f = s.TermsOf(file.Path.string());
+    if (!f.Ok()) return out;
+    const auto kind = [&](RefId r) { return s.Terms.KindOf(f.Refs.Refs[r].ValueId); };
+    // Return whether a name under the expression is undefined in the file. What a pattern binds is no use of a name.
+    const auto expect = [&](RefId r, uint32_t base, std::vector<Span> &spans, const auto &self) -> bool {
+        const Kind k = kind(r);
+        const auto parts = f.Refs.Children(r);
+        bool found = false;
+        for (const RefId part : k == Kind::Clause || k == Kind::Rule || k == Kind::Lambda ? parts.last(1) : parts) found |= self(part, base, spans, self);
+        if (found || (k != Kind::Ident && k != Kind::NegIdent && k != Kind::Access)) return found;
+        ++out.Names;
+        const auto definition = DefinitionOf(s, Place{&f, r});
+        if (definition || std::string_view(definition.error()) != "nothing defines this name") return false;
+        spans.push_back({f.Refs.Refs[r].SpanBegin - base, f.Refs.Refs[r].SpanEnd - base});
+        return true;
+    };
+    const size_t stride = std::max<size_t>(1, f.Refs.Refs.size() / 96);
+    for (RefId r = 0; r < f.Refs.Refs.size() && out.Failure.empty(); r += stride) {
+        const TermRef &t = f.Refs.Refs[r];
+        const std::string_view text = std::string_view(f.Text).substr(t.SpanBegin, t.SpanEnd - t.SpanBegin);
+        if (!IsExpression(kind(r)) || ParseExpression(s.Terms, text).Root != t.ValueId) continue;
+        std::vector<Span> expected;
+        expect(r, t.SpanBegin, expected, expect);
+        const std::vector<Span> found = UndefinedIn(s, {&f, r}, text);
+        ++out.Stages;
+        out.Undefined += found.size();
+        if (!std::ranges::equal(found, expected, [](Span a, Span b) { return a.Begin == b.Begin && a.End == b.End; }))
+            out.Failure = std::format("{} at {}: {} undefined names where the file has {}", file.Relative, t.SpanBegin, found.size(), expected.size());
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("an expression written again in its place has the undefined names that the file has under it") {
+    Retyped total;
+    for (const Retyped &r : MapEach<Retyped>(WholeCorpus(), Retype)) {
+        if (!r.Failure.empty()) FAIL_CHECK(r.Failure);
+        total.Stages += r.Stages;
+        total.Names += r.Names;
+        total.Undefined += r.Undefined;
+    }
+    MESSAGE(total.Stages, " expressions, ", total.Names, " names, ", total.Undefined, " undefined");
+    CHECK(total.Stages == 31100);
+    CHECK(total.Undefined == 1601);
 }

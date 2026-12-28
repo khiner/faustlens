@@ -35,7 +35,7 @@ struct Printer {
             ~Exit() { Sink.Leave(); }
         } exit{Sink};
         const OpRow &row = RowOf(T, v);
-        const bool parens = row.Level != 0 && (row.Level < ctx.MinPrec || !Fits(row, ctx.Level));
+        const bool parens = NeedsParens(row, ctx);
         const bool grouped = parens || Sink.AlreadyGrouped(v);
         if (Sink.Retain(v, parens)) return;
         // Bound recursion for terms constructed by edits.

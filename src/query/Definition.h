@@ -2,6 +2,7 @@
 #pragma once
 
 #include "files/Session.h"
+#include "query/Source.h"
 
 #include <expected>
 #include <string>
@@ -36,5 +37,18 @@ std::expected<Place, const char *> DefinitionOf(Session &, Place);
 
 // Return the expressions that make up a stage: the definition it names, or else its operands.
 std::expected<std::vector<Place>, const char *> Inside(Session &, Place);
+
+// Return what an expression written at a place can name, in the order of the names:
+// each definition in scope as its head is written, such as `lowpass(N,fc)`, each parameter around the place, and each keyword.
+// After a qualifier, such as `fi` or `a.b`, return the members of what the qualifier names there instead.
+// A keyword that is written as a call has a head too: `hslider("label", init, min, max, step)`.
+std::vector<std::string> NamesAt(Session &, Place, std::string_view qualifier = {});
+
+// Return what the libraries and environments in scope at a place define themselves, each written from the place, such as `fi.lowpass(N,fc)`,
+// in the order of the names after the dot.
+std::vector<std::string> MembersAt(Session &, Place);
+
+// Return where text written for a place uses a name that nothing defines there.
+std::vector<Span> UndefinedIn(Session &, Place, std::string_view text);
 
 } // namespace faustlens

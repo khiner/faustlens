@@ -10,31 +10,21 @@
 using namespace faustlens;
 using namespace faustlens::test;
 
-TEST_CASE("inline fields trim whitespace and reject comments and malformed tokens") {
+TEST_CASE("typed text is written without the blanks and comments around its expression, and declined unless it is one expression") {
     File f("process = hslider(\"gain\",0,0,1,0.1);");
     const RefId number = f.RefFor("0.1");
-    for (const char *input : {"2 //note", "2 /*note*/", "2 /*", "2 3"}) {
+    for (const char *input : {"", "2 /*", "2 3", "2 +", "2; x = 3", "\"new\"", "\"unterminated", ")"}) {
         CAPTURE(input);
         CHECK_FALSE(f.Ed->Retext(number, input));
     }
-    const Edit e = f.Ed->Retext(number, " \t2.5 \n");
-    REQUIRE(e);
-    CHECK(f.Terms.Lexeme(e.Value) == "2.5");
-    const auto parsed = Parse(f.Terms, f.After(e));
-    REQUIRE(parsed.Diags.empty());
-    const ValueId widget = ClauseBody(f.Terms, parsed.Root);
-    CHECK(f.Terms.Child(widget, 3) == e.Value);
-    const RefId label = f.RefFor("hslider(\"gain\",0,0,1,0.1)");
-    for (const char *input : {"\"new\" //note", "\"new\" /*note*/", "\"unterminated", "\"a\" \"b\""}) {
+    for (const char *input : {" \t2.5 \n", "2.5 // note", "/* a */ 2.5 /* b */", "(2.5)"}) {
         CAPTURE(input);
-        CHECK_FALSE(f.Ed->Retext(label, input));
+        const Edit e = f.Ed->Retext(number, input);
+        REQUIRE(e);
+        CHECK(f.Terms.Lexeme(e.Value) == "2.5");
+        CHECK(f.After(e) == "process = hslider(\"gain\",0,0,1,2.5);");
     }
-    const Edit renamed = f.Ed->Retext(label, " \"new\" \t");
-    REQUIRE(renamed);
-    CHECK(f.Terms.Lexeme(renamed.Value) == "\"new\"");
-    const auto relabelled = Parse(f.Terms, f.After(renamed));
-    REQUIRE(relabelled.Diags.empty());
-    CHECK(ClauseBody(f.Terms, relabelled.Root) == renamed.Value);
+    CHECK(f.Ed->Retext(f.R.Refs.Root(), "x").Declined != nullptr);
 }
 
 TEST_CASE("deleting an equal stage retains the chosen sibling occurrence") {
@@ -87,6 +77,28 @@ TEST_CASE("wrap a selection: the bare key press supplies `_`") {
     CHECK(f.After(f.Ed->Compose(f.RefFor("b"), Kind::Merge, uint8_t(MergeSpelling::Plus), Side::After)) == "process = a : (b +> _);");
 }
 
+TEST_CASE("the part that a composition adds is at its path in a parse of the composed text, and an edit that adds nothing has no path") {
+    File f("process = a : (b , k);");
+    // Return where the added part is written, with the text after the edit.
+    const auto added = [&](const Edit &e) {
+        std::string text = f.After(e);
+        const ParseResult p = Parse(f.Terms, text);
+        RefId at = p.Refs.Root();
+        for (const uint32_t i : f.Ed->Added(e)) at = p.Refs.Children(at)[i];
+        return text.insert(p.Refs.Refs[at].SpanBegin, "#");
+    };
+    CHECK(added(f.Ed->Compose(f.RefFor("a"), Kind::Seq, 0, Side::After)) == "process = a : #_ : (b , k);");
+    CHECK(added(f.Ed->Compose(f.RefFor("a"), Kind::Seq, 0, Side::Before)) == "process = #_ : a : (b , k);");
+    CHECK(added(f.Ed->Compose(f.RefFor("b , k"), Kind::Seq, 0, Side::After)) == "process = a : (b , k) : #_;");
+    CHECK(added(f.Ed->Compose(f.RefFor("b"), Kind::Par, 0, Side::After)) == "process = a : b , #_ , k;");
+    CHECK(added(f.Ed->Compose(f.RefFor("k"), Kind::RecComp, 0, Side::After)) == "process = a : (b , k ~ #_);");
+    CHECK(
+        added(f.Ed->Compose(f.RefFor("b"), Kind::Seq, 0, Side::After, f.Terms.MakeLeaf(Kind::Ident, f.Terms.InternStr("x")))) == "process = a : ((b : #x) , k);"
+    );
+    CHECK(f.Ed->Added(f.Ed->Delete(f.RefFor("b"))).empty());
+    CHECK(f.Ed->Added(f.Ed->Compose(f.R.Refs.Root(), Kind::Seq, 0, Side::After)).empty());
+}
+
 TEST_CASE("a wrap keeps the comments in the stage it wraps") {
     File f("process = a /* keep */ : b;");
     CHECK(f.After(f.Ed->Compose(f.RefFor("b"), Kind::Seq, 0, Side::After)) == "process = a /* keep */ : b : _;");
@@ -114,23 +126,43 @@ TEST_CASE("change a literal: the siblings are never reprinted") {
     CHECK(f.After(e) == "process = hslider(\"gain\", 0, /* lo */ 0, 1.5, 0.1);");
 }
 
-TEST_CASE("change a UI label: the text is the source spelling, quotes included") {
-    File f("process = hslider(\"gain\", 0, 0, 1, 0.1);");
-    CHECK(f.After(f.Ed->Retext(f.RefFor("hslider(\"gain\", 0, 0, 1, 0.1)"), "\"level\"")) == "process = hslider(\"level\",0,0,1,0.1);");
-    CHECK(f.Ed->Retext(f.RefFor("hslider(\"gain\", 0, 0, 1, 0.1)"), "level").Declined != nullptr);
+TEST_CASE("typed text replaces a stage as it is written, and the text of the stage itself changes nothing") {
+    File f("process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.1) : foo;");
+    const RefId slider = f.RefFor("hslider(\"gain\", 0, /* lo */ 0, 1, 0.1)");
+    CHECK(f.After(f.Ed->Retext(slider, "vslider(\"level\",0,  0, 1, 0.1)")) == "process = vslider(\"level\",0,  0, 1, 0.1) : foo;");
+    CHECK(f.Ctx->Splice(f.Ed->Retext(slider, "hslider(\"gain\", 0, /* lo */ 0, 1, 0.1)")).empty());
+    CHECK(f.After(f.Ed->Retext(f.RefFor("0.1"), "-1")) == "process = hslider(\"gain\", 0, /* lo */ 0, 1, -1) : foo;");
+    CHECK(
+        f.After(f.Ed->Retext(f.RefFor("foo"), "fi.lowpass(2, 1000) /* cut */ : *(0.5)")) ==
+        "process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.1) : fi.lowpass(2, 1000) /* cut */ : *(0.5);"
+    );
+    CHECK(f.After(f.Ed->Retext(f.RefFor("foo"), "a // one\n  : b")) == "process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.1) : a // one\n  : b;");
 }
 
-TEST_CASE("retext is declined where the text is not what the node spells") {
-    File f("process = hslider(\"gain\", 0, 0, 1, 0.1) : foo;");
-    CHECK(f.Ed->Retext(f.RefFor("0.1"), "banana").Declined != nullptr);
-    CHECK(f.Ed->Retext(f.RefFor("0.1"), "1 2").Declined != nullptr);
-    CHECK(f.Ed->Retext(f.RefFor("0.1"), "-1").Declined != nullptr);
-    CHECK(f.Ed->Retext(f.RefFor("foo"), "bar").Declined != nullptr);
+TEST_CASE("typed text gets parentheses only where its place needs them, and is kept apart from the tokens beside it") {
+    File f("process = a, (x : y), f(b) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("a"), "p : q")) == "process = (p : q), (x : y), f(b) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("a"), "(p : q)")) == "process = (p : q), (x : y), f(b) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("a"), "p ~ q")) == "process = p ~ q, (x : y), f(b) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("x : y"), "z")) == "process = a, z, f(b) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("x : y"), "x : z")) == "process = a, (x : z), f(b) :k;");
+    {
+        // Parentheses that stay keep what they have beside the expression. Those that are not needed go with it.
+        File lines("process = a, ( // two\n    x : y\n);");
+        CHECK(lines.After(lines.Ed->Retext(lines.RefFor("x : y"), "x\n    : z")) == "process = a, ( // two\n    x\n    : z\n);");
+        CHECK(lines.After(lines.Ed->Retext(lines.RefFor("x : y"), "z")) == "process = a, z;");
+    }
+    CHECK(f.Ctx->Splice(f.Ed->Retext(f.RefFor("x : y"), "x : y")).empty());
+    CHECK(f.After(f.Ed->Retext(f.RefFor("b"), "p, q")) == "process = a, (x : y), f((p, q)) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("b"), "p : q")) == "process = a, (x : y), f(p : q) :k;");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("k"), ">(0)")) == "process = a, (x : y), f(b) : >(0);");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("f"), "g : h")) == "process = a, (x : y), (g : h)(b) :k;");
 }
 
 TEST_CASE("a waveform's numbers carry their sign, and take no stage") {
     File f("process = waveform{0, -1, 2};");
-    CHECK(f.After(f.Ed->Retext(f.RefFor("2"), "-3")) == "process = waveform{0, -1, -3};");
+    CHECK(f.After(f.Ed->Retext(f.RefFor("2"), " -3 ")) == "process = waveform{0, -1, -3};");
+    CHECK(f.Ed->Retext(f.RefFor("2"), "x").Declined != nullptr);
     // Waveform value lists permit numeric literals only.
     CHECK(f.Ed->Compose(f.RefFor("2"), Kind::Seq, 0, Side::After).Declined != nullptr);
 }

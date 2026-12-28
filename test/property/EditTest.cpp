@@ -27,14 +27,15 @@ struct Check {
     size_t Budget = 96;
 
     // Return the first source ref whose required bytes were removed.
-    template<class Retain> bool Run(const char *what, RefId at, const Edit &e, Retain retain) {
+    template<class Retain> bool Run(const char *what, RefId at, const Edit &e, Retain retain, ValueId added_value = NoTerm) {
         const TermRef &t = L.R.Refs.Refs[e.Target];
         const EditScript script = L.Ctx->Splice(e);
         ++Sw.A;
         if (const char *why = BadScript(script, t)) return Fail(what, at, why);
         if (const RefId lost = retain(script); lost != NoRef)
             return Fail(what, at, std::format("ref {} ({}) lost its bytes", lost, KindName(L.Terms.KindOf(L.R.Refs.Refs[lost].ValueId))));
-        if (!CommentsSalvaged(L, F, script, Sw.B)) return Fail(what, at, "comment lost");
+        // Typed text takes the place of the comments in what it replaces.
+        if (e.Spelling.empty() && !CommentsSalvaged(L, F, script, Sw.B)) return Fail(what, at, "comment lost");
         if (Budget == 0 || at % std::max<size_t>(1, L.R.Refs.Refs.size() / 96) != 0) return true;
         --Budget;
         ValueId expected = e.Value;
@@ -60,11 +61,20 @@ struct Check {
             const std::string_view retained(text.data() + now.OuterBegin, now.OuterEnd - now.OuterBegin);
             if (retained.find(bytes) == std::string_view::npos) return Fail(what, at, "linked bytes missing at their destination occurrence");
         }
+        // The part that no source gives is at its path.
+        if (added_value != NoTerm) {
+            RefId dest = r.Refs.Root();
+            for (const uint32_t index : L.Ed->Added(e)) {
+                if (index >= r.Refs.Children(dest).size()) return Fail(what, at, "the path of the added part leads nowhere");
+                dest = r.Refs.Children(dest)[index];
+            }
+            if (r.Refs.Refs[dest].ValueId != added_value) return Fail(what, at, "the added part is not at its path");
+        }
         return true;
     }
 
-    bool Run(const char *what, RefId at, const Edit &e, const std::vector<uint32_t> &path = {}, RefId dropped = NoRef) {
-        return Run(what, at, e, [&](const EditScript &script) { return LostBytes(L, F.Text, e.Target, path, dropped, script); });
+    bool Run(const char *what, RefId at, const Edit &e, const std::vector<uint32_t> &path = {}, RefId dropped = NoRef, ValueId added_value = NoTerm) {
+        return Run(what, at, e, [&](const EditScript &script) { return LostBytes(L, F.Text, e.Target, path, dropped, script); }, added_value);
     }
 
     bool Fail(const char *what, RefId at, const std::string &why) {
@@ -123,7 +133,7 @@ TEST_CASE("wrap and insert: a new stage leaves every other node's bytes alone") 
         const Connective &c = Connectives[i % std::size(Connectives)];
         const Side side = (i / std::size(Connectives)) % 2 ? Side::Before : Side::After;
         const Edit e = ed.Compose(i, c.Kind, c.Form, side, probe);
-        return !e || ck.Run("compose", i, e);
+        return !e || ck.Run("compose", i, e, {}, NoRef, probe);
     });
     Report(m, Counts(m, "compositions"));
     CHECK(m.A == 426061);
@@ -139,15 +149,15 @@ TEST_CASE("delete: removing a stage leaves the other one's bytes alone") {
     CHECK(m.A == 240422);
 }
 
-TEST_CASE("retext: a changed literal or label leaves its siblings' bytes alone") {
-    const Sweep m = SweepRefs([](Check &ck, EditContext &ed, RefId i) {
-        const Kind k = ck.L.Terms.KindOf(ck.L.R.Refs.Refs[i].ValueId);
-        const bool number = k == Kind::Int || k == Kind::Real;
-        const Edit e = ed.Retext(i, number ? "987654" : "\"fl_probe\"");
-        return !e || ck.Run("retext", i, e);
+TEST_CASE("retext: typed text only changes the bytes of its stage, and parses to the expression it spells in every place") {
+    constexpr const char *Typed[] = {"fl_probe", "fl_a : fl_b", "fl_a, fl_b", "*(fl_a)", "fl_f(1, 2) /* note */ ~ fl_g", "-fl_a", "fl_a with { fl_a = 1; }",
+                                     "987654"};
+    const Sweep m = SweepRefs([&](Check &ck, EditContext &ed, RefId i) {
+        const Edit e = ed.Retext(i, Typed[i % std::size(Typed)]);
+        return !e || ck.Run("retext", i, e, [](const EditScript &) { return NoRef; }, e.Value);
     });
-    Report(m, Counts(m, "retexts"));
-    CHECK(m.A == 120746);
+    Report(m, std::format("retexts at {} refs", m.A));
+    CHECK(m.A == 430017);
 }
 
 TEST_CASE("rewire: a route's other entries keep their bytes") {
@@ -172,8 +182,8 @@ TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identica
         EditContext &ed = *l.Ed;
         for (RefId i = 0; i < l.R.Refs.Refs.size(); ++i) {
             const ValueId v = l.R.Refs.Refs[i].ValueId;
-            if (const Kind k = l.Terms.KindOf(v); k != Kind::Int && k != Kind::Real && !IsLabelled(k)) continue;
-            const Edit e = ed.Retext(i, l.Terms.Lexeme(v));
+            const TermRef &t = l.R.Refs.Refs[i];
+            const Edit e = ed.Retext(i, std::string_view(f.Text).substr(t.SpanBegin, t.SpanEnd - t.SpanBegin));
             if (!e) continue;
             ++sw.A;
             if (e.Value != v) {
@@ -200,6 +210,6 @@ TEST_CASE("Hippocraticness: an identity edit from the catalogue is byte-identica
         }
     });
     Report(m, std::format("identity retexts at {} refs, identity connects at {} routes", m.A, m.B));
-    CHECK(m.A == 118943);
+    CHECK(m.A == 457716);
     CHECK(m.B == 22);
 }

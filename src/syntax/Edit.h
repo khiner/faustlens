@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -20,6 +21,7 @@ struct Edit {
     // User-facing refusal reason when Target is NoRef.
     const char *Declined = nullptr;
     std::vector<SourceLink> Links;
+    std::string Spelling; // the text that a person typed for the value, which is written in place of a print of it
 
     explicit operator bool() const { return Target != NoRef; }
 };
@@ -49,8 +51,12 @@ struct EditContext {
     // Replace the containing composition with the selection's sibling.
     Edit Delete(RefId sel);
 
-    // Interpret text as source spelling, including quotes.
+    // Replace the selection with the expression that the text spells, written as the text writes it.
     Edit Retext(RefId sel, std::string_view text);
+
+    // Return the child indices from the root of the refs to the part of an edit's value that no source gives, such as the stage that Compose adds.
+    // They lead to that part in a parse of the edited text. Empty when a source gives every part.
+    std::vector<uint32_t> Added(const Edit &) const;
 
     // Add or remove one pair of 1-based source channels.
     Edit Connect(RefId route, uint32_t in, uint32_t out) { return Rewire(route, in, out, true); }

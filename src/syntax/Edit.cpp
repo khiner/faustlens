@@ -1,8 +1,10 @@
 #include "syntax/Edit.h"
 
 #include "syntax/Lexer.h"
+#include "syntax/Parser.h"
 #include "syntax/Prec.h"
 
+#include <algorithm>
 #include <charconv>
 #include <span>
 #include <string>
@@ -24,8 +26,8 @@ Tok SoleToken(std::string_view text) {
 }
 
 // Signed literals are single leaves only inside waveform syntax.
-Tok SoleNumber(std::string_view text, bool signed_ok) {
-    if (signed_ok && (text.starts_with('-') || text.starts_with('+'))) text.remove_prefix(1);
+Tok SoleNumber(std::string_view text) {
+    if (text.starts_with('-') || text.starts_with('+')) text.remove_prefix(1);
     const Tok t = SoleToken(text);
     return t == Tok::Int || t == Tok::Float ? t : Tok::Eof;
 }
@@ -117,6 +119,30 @@ Edit EditContext::Compose(RefId sel, Kind comp, uint8_t form, Side side, ValueId
     return Replacement(sel, Join(*this, comp, form, std::move(a), std::move(b)));
 }
 
+std::vector<uint32_t> EditContext::Added(const Edit &e) const {
+    std::vector<uint32_t> path;
+    if (!e) return path;
+    const auto above = Refs.PathTo(e.Target);
+    for (size_t i = 1; i < above.size(); ++i)
+        path.push_back(uint32_t(std::ranges::find(Refs.Children(above[i - 1]), above[i]) - Refs.Children(above[i - 1]).begin()));
+    // Go down the value to the first part that no link is at or under.
+    const size_t root = path.size();
+    const auto descend = [&](ValueId v, const auto &self) -> bool {
+        const std::span here(path.begin() + long(root), path.end());
+        const auto under = [&](const SourceLink &l) { return l.Path.size() >= here.size() && std::ranges::equal(here, std::span(l.Path).first(here.size())); };
+        if (std::ranges::none_of(e.Links, under)) return true;
+        if (std::ranges::any_of(e.Links, [&](const SourceLink &l) { return under(l) && l.Path.size() == here.size(); })) return false;
+        for (uint32_t i = 0; i < Terms.Children(v).size(); ++i) {
+            path.push_back(i);
+            if (self(Terms.Child(v, i), self)) return true;
+            path.pop_back();
+        }
+        return false;
+    };
+    if (!descend(e.Value, descend)) path.clear();
+    return path;
+}
+
 Edit EditContext::Delete(RefId sel) {
     if (sel >= Refs.Refs.size()) return {NoRef, NoTerm, "nothing is selected"};
     const RefId up = Parent(sel);
@@ -128,29 +154,19 @@ Edit EditContext::Delete(RefId sel) {
 }
 
 Edit EditContext::Retext(RefId sel, std::string_view text) {
-    text = Trim(text);
     if (sel >= Refs.Refs.size()) return {NoRef, NoTerm, "nothing is selected"};
-    const ValueId self = ValueOf(sel);
-    const Kind kind = Terms.KindOf(self);
-    if (kind == Kind::Int || kind == Kind::Real) {
-        const RefId up = Parent(sel);
-        const bool signed_ok = up != NoRef && KindAt(up) == Kind::Waveform;
-        const Tok tok = SoleNumber(text, signed_ok);
-        if (tok == Tok::Eof) return {NoRef, NoTerm, "not a number"};
-        return {sel, Terms.MakeLeaf(tok == Tok::Int ? Kind::Int : Kind::Real, Terms.InternStr(text))};
+    if (!IsExpression(KindAt(sel))) return {NoRef, NoTerm, "not an expression"};
+    if (const RefId up = Parent(sel); up != NoRef && KindAt(up) == Kind::Waveform) {
+        text = Trim(text);
+        const Tok tok = SoleNumber(text);
+        if (tok == Tok::Eof) return {NoRef, NoTerm, "a waveform holds numbers, not stages"};
+        return {sel, Terms.MakeLeaf(tok == Tok::Int ? Kind::Int : Kind::Real, Terms.InternStr(text)), nullptr, {}, std::string(text)};
     }
-    if (IsLabelled(kind)) {
-        if (SoleToken(text) != Tok::String) return {NoRef, NoTerm, "a label is a quoted string"};
-        // Copy before interning can reallocate the table.
-        const Node node = Terms.Get(self);
-        const auto span = Terms.Children(self);
-        const std::vector<ValueId> kids(span.begin(), span.end());
-        Edit edit{sel, Terms.Make(kind, node.Form, Terms.InternStr(text), node.Aux, kids)};
-        const auto refs = Refs.Children(sel);
-        for (uint32_t i = 0; i < refs.size(); ++i) edit.Links.push_back({{i}, refs[i]});
-        return edit;
-    }
-    return {NoRef, NoTerm, "this node has no text of its own"};
+    const ParseResult typed = ParseExpression(Terms, text);
+    if (typed.Root == NoTerm) return {NoRef, NoTerm, "this text is not an expression"};
+    // Without the comments and the parentheses around the whole of it: the place it goes to says whether it needs any.
+    const TermRef &all = typed.Refs.Refs[typed.Refs.Root()];
+    return {sel, typed.Root, nullptr, {}, std::string(text.substr(all.SpanBegin, all.SpanEnd - all.SpanBegin))};
 }
 
 std::vector<RefId> EditContext::EntryRefs(RefId route) const {

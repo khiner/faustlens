@@ -15,6 +15,9 @@ struct Ctx {
     StrId Name = 0; // parent definition name for Clause printing
 };
 
+// Return whether an operator is written in parentheses where it is printed.
+constexpr bool NeedsParens(const OpRow &row, const Ctx &ctx) { return row.Level != 0 && (row.Level < ctx.MinPrec || !Fits(row, ctx.Level)); }
+
 struct Sink {
     virtual ~Sink() = default;
     virtual void Print(std::string_view) = 0;

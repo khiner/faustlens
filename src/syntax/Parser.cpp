@@ -709,4 +709,17 @@ struct Parser {
 
 ParseResult Parse(Terms &terms, std::string_view src, uint32_t file_index) { return Parser(terms, src, file_index).Run(); }
 
+ParseResult ParseExpression(Terms &terms, std::string_view text) {
+    Parser p(terms, text, 0);
+    ParseResult out;
+    try {
+        const Built e = p.ParseExpr(0, Level::Expression);
+        if (!p.At(Tok::Eof)) p.Fail();
+        if (p.Diags.empty()) out.Root = e.V, out.Refs = p.Refs.Finish(e.R);
+    } catch (const ParseError &) {}
+    out.Tokens = std::move(p.Tokens);
+    out.Diags = std::move(p.Diags);
+    return out;
+}
+
 } // namespace faustlens

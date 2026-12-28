@@ -32,6 +32,12 @@ struct CtxCollector : Sink {
     }
 };
 
+// Return the source token that ends at an offset, or nothing.
+std::string_view TokenEndingAt(const SpliceContext &sc, uint32_t at) {
+    const auto it = std::ranges::lower_bound(sc.Tokens, at, {}, &Token::End);
+    return at == 0 || it == sc.Tokens.end() || it->End != at ? std::string_view() : sc.Src.substr(it->Begin, at - it->Begin);
+}
+
 struct SpliceSink : Sink {
     const SpliceContext &Sc;
     std::string_view S;
@@ -184,21 +190,12 @@ struct SpliceSink : Sink {
 
     void Append(std::string_view text) { AppendUnfused(Pending, Anchor, text); }
 
-    // Include left context from the final source token boundary.
-    std::string_view FileLeftOf(uint32_t at) const {
-        if (at == 0) return {};
-        const TokenVector &toks = Sc.Tokens;
-        const auto it = std::ranges::lower_bound(toks, at, {}, &Token::End);
-        if (it == toks.end() || it->End != at) return {};
-        return S.substr(it->Begin, at - it->Begin);
-    }
-
     void Flush(uint32_t upto) {
         const std::string_view original = S.substr(Cursor, upto - Cursor);
         if (original != Pending) {
             std::string text = Salvage(Pending, Cursor, upto);
             // Check newly adjacent source tokens after an empty replacement.
-            if (WouldFuse(FileLeftOf(Cursor), text.empty() ? S.substr(upto) : text)) text.insert(text.begin(), ' ');
+            if (WouldFuse(TokenEndingAt(Sc, Cursor), text.empty() ? S.substr(upto) : text)) text.insert(text.begin(), ' ');
             if (!text.empty() && WouldFuse(text, S.substr(upto))) text += ' ';
             Script.push_back({Cursor, upto, std::move(text)});
         }
@@ -321,6 +318,17 @@ EditScript SpliceContext::Splice(RefId target, ValueId new_root) const {
 
 EditScript SpliceContext::Splice(const Edit &edit) const {
     if (edit.Target >= Refs.Refs.size()) return {};
+    if (!edit.Spelling.empty()) {
+        const TermRef &at = Refs.Refs[edit.Target];
+        if (edit.Value == at.ValueId && edit.Spelling == Src.substr(at.SpanBegin, at.SpanEnd - at.SpanBegin)) return {};
+        const bool parens = NeedsParens(RowOf(Terms, edit.Value), At(edit.Target));
+        // Parentheses that the source has stay, with the blanks and the comments that they have beside the expression.
+        if (parens && at.OuterBegin < at.SpanBegin) return {{at.SpanBegin, at.SpanEnd, edit.Spelling}};
+        std::string text = parens ? std::format("({})", edit.Spelling) : edit.Spelling;
+        if (WouldFuse(TokenEndingAt(*this, at.OuterBegin), text)) text.insert(text.begin(), ' ');
+        if (WouldFuse(text, Src.substr(at.OuterEnd))) text += ' ';
+        return {{at.OuterBegin, at.OuterEnd, std::move(text)}};
+    }
     const auto unchanged = [&](const SourceLink &link) {
         RefId r = edit.Target;
         for (const uint32_t index : link.Path) {

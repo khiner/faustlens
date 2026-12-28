@@ -20,4 +20,7 @@ struct ParseResult {
 
 ParseResult Parse(Terms &, std::string_view src, uint32_t file_index = 0);
 
+// Parse text that is one expression and nothing else. The root is that expression, or NoTerm.
+ParseResult ParseExpression(Terms &, std::string_view text);
+
 } // namespace faustlens

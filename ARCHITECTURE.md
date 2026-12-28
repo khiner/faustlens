@@ -75,6 +75,7 @@ An editor can use it to draw channel counts and the values inside a call without
 An edit replaces one expression.
 It contains the new term, and links from parts of that term to the source text they came from.
 `SpliceContext` copies the linked text and prints the rest.
+An edit that a person typed contains their text as well, which is written as they typed it.
 
 Links are necessary because equal expressions share one term.
 They record which occurrence was kept, moved, or copied.
@@ -92,9 +93,11 @@ The parser accepts incomplete source. It turns text it cannot parse into a hole,
 
 | Function | Use |
 |---|---|
-| `EditContext` | Add, remove, change, and rewire stages |
+| `EditContext` | Add, remove, retype, and rewire stages |
 | `Expand` | Replace an expression with source for the circuit it evaluates to |
 | `DefinitionOf`, `Inside` | Find the source of a definition, without evaluating |
+| `NamesAt`, `MembersAt` | List the names that an expression at some place can use, and what the libraries in scope define |
+| `UndefinedIn` | Find the names in typed text that nothing defines at its place |
 | `ControlOrigins` | Find the expressions that declare each control |
 
 ## Running
