@@ -3,9 +3,11 @@
 #include "syntax/Lexer.h"
 #include "syntax/Parser.h"
 #include "syntax/Prec.h"
+#include "syntax/Printer.h"
 
 #include <algorithm>
 #include <charconv>
+#include <ranges>
 #include <span>
 #include <string>
 
@@ -30,6 +32,13 @@ Tok SoleNumber(std::string_view text) {
     if (text.starts_with('-') || text.starts_with('+')) text.remove_prefix(1);
     const Tok t = SoleToken(text);
     return t == Tok::Int || t == Tok::Float ? t : Tok::Eof;
+}
+
+// Return whether a label reads a name.
+bool Reads(std::string_view label, std::string_view name) {
+    for (auto read = NextRead(label); read; read = NextRead(label, read->End))
+        if (read->Name == name) return true;
+    return false;
 }
 
 // Read an Int leaf in plain decimal only.
@@ -87,12 +96,6 @@ LinkedTerm FoldLinked(EditContext &ed, Kind kind, uint8_t form, std::vector<Link
 Edit Replacement(RefId target, LinkedTerm term) { return {target, term.Value, nullptr, std::move(term.Links)}; }
 
 } // namespace
-
-EditContext::EditContext(faustlens::Terms &t, const RefTree &tree) : Terms(t), Refs(tree) {
-    ParentOf.assign(Refs.Refs.size(), NoRef);
-    for (RefId r = 0; r < Refs.Refs.size(); ++r)
-        for (const RefId c : Refs.Children(r)) ParentOf[c] = r;
-}
 
 Edit EditContext::Compose(RefId sel, Kind comp, uint8_t form, Side side, ValueId stage) {
     if (!IsComposition(comp)) return {NoRef, NoTerm, "not a composition"};
@@ -167,6 +170,78 @@ Edit EditContext::Retext(RefId sel, std::string_view text) {
     // Without the comments and the parentheses around the whole of it: the place it goes to says whether it needs any.
     const TermRef &all = typed.Refs.Refs[typed.Refs.Root()];
     return {sel, typed.Root, nullptr, {}, std::string(text.substr(all.SpanBegin, all.SpanEnd - all.SpanBegin))};
+}
+
+Edit EditContext::Extract(RefId sel, std::string_view identifier) {
+    if (sel >= Refs.Refs.size()) return {NoRef, NoTerm, "nothing is selected"};
+    if (!IsExpression(KindAt(sel))) return {NoRef, NoTerm, "not an expression"};
+    identifier = Trim(identifier);
+    if (SoleToken(identifier) != Tok::Ident)
+        return {NoRef, NoTerm, std::ranges::contains(Keywords(), identifier, &Spelling::Text) ? "this is a keyword" : "this is not an identifier"};
+    const auto payload = [&](RefId r) { return Terms.Get(ValueOf(r)).Payload; };
+
+    // A `[...]` replaces definitions by identifier in the scope of the value that it modifies, which can be any scope of the file.
+    // So what a `[...]` defines is not defined a second time, and a selection that uses it stays where it is.
+    // The same goes for what a `letrec` around the selection defines recursively: as an argument, it would be reduced to a number when it is constant.
+    const auto has = [&](RefId r, Kind kind) { return Terms.Has(ValueOf(r), kind); };
+    const auto all = std::views::iota(RefId(0), RefId(Refs.Refs.size()));
+    std::vector<StrId> bound, hidden;
+    if (has(Refs.Root(), Kind::ModifLocalDef))
+        for (const RefId r : all)
+            if (KindAt(r) == Kind::ModifLocalDef) hidden.append_range(Refs.Children(r).subspan(1) | std::views::transform(payload));
+
+    // Go out to the `with` that gets the definition, or to the definition or `case` rule that gets a `with` for it.
+    // A lambda or an iteration on the way binds names that the new definition takes as parameters.
+    RefId into = NoRef;
+    const auto path = Refs.PathTo(sel);
+    for (size_t up = path.size() - 1; up-- > 0;) {
+        const RefId child = path[up + 1], at = path[up];
+        const auto kids = Refs.Children(at);
+        const Kind kind = KindAt(at);
+        if (kind == Kind::Waveform) return {NoRef, NoTerm, "a waveform holds numbers, not stages"};
+        if ((kind == Kind::Clause || kind == Kind::Rule) && child != kids.back()) return {NoRef, NoTerm, "this is part of a pattern"};
+        if (into != NoRef) continue;
+        if (kind == Kind::With || kind == Kind::Clause || kind == Kind::Rule || kind == Kind::RecDef) into = at;
+        if (kind == Kind::Iterate && child == kids.back()) bound.insert(bound.begin(), payload(at));
+        if (kind == Kind::Lambda) bound.insert_range(bound.begin(), kids.first(kids.size() - 1) | std::views::transform(payload));
+        if (kind == Kind::LetRec)
+            hidden.append_range(kids | std::views::filter([&](RefId r) { return KindAt(r) == Kind::RecDef; }) | std::views::transform(payload));
+    }
+    if (into == NoRef) return {NoRef, NoTerm, "no definition holds this"};
+    if (std::ranges::any_of(Refs.Children(into), [&](RefId r) { return KindAt(r) == Kind::Hole; })) return {NoRef, NoTerm, "a definition here does not parse"};
+
+    // Return whether an expression uses a name: as an identifier or in a label. An environment looks up a member that it does not define
+    // in the scopes around where it is written, so a member is a use too where an environment is written.
+    // Equal terms are one term, and each is looked at once: a definition that is generated has far fewer terms than refs.
+    std::vector<bool> seen;
+    const auto search = [&](ValueId in, StrId name, bool members, const auto &self) -> bool {
+        if (seen[in]) return false;
+        seen[in] = true;
+        const Kind kind = Terms.KindOf(in);
+        const StrId text = Terms.Get(in).Payload;
+        if ((kind == Kind::Ident || kind == Kind::NegIdent || (members && kind == Kind::Access)) && text == name) return true;
+        if ((IsLabelled(kind) || kind == Kind::Modulator) && Reads(Terms.Str(text), Terms.Str(name))) return true;
+        return std::ranges::any_of(Terms.Children(in), [&](ValueId kid) { return self(kid, name, members, self); });
+    };
+    const auto uses = [&](RefId in, StrId name) {
+        seen.assign(ValueOf(in) + 1, false); // a term is made after the terms under it
+        return search(ValueOf(in), name, has(in, Kind::Environment), search);
+    };
+    // The new definition is seen in all of the `with`, or of the clause or rule that gets one, which must not use the identifier already.
+    // An environment that is written there looks the identifier up there when it is read as a member that the environment does not define.
+    const StrId id = Terms.InternStr(identifier);
+    const bool defined = std::ranges::any_of(Refs.Children(into), [&](RefId r) { return KindAt(r) == Kind::Definition && payload(r) == id; });
+    const auto member = [&](RefId r) { return KindAt(r) == Kind::Access && payload(r) == id; };
+    if (defined || std::ranges::contains(bound, id) || std::ranges::contains(hidden, id) || uses(into, id) ||
+        (has(into, Kind::Environment) && std::ranges::any_of(all, member)))
+        return {NoRef, NoTerm, "this identifier is already used here"};
+    if (std::ranges::any_of(hidden, [&](StrId name) { return uses(sel, name); })) return {NoRef, NoTerm, "this uses what a `letrec` or a `[...]` defines"};
+
+    std::vector<ValueId> call{Terms.MakeLeaf(Kind::Ident, id)};
+    for (const StrId name : bound)
+        if (const ValueId argument = Terms.MakeLeaf(Kind::Ident, name); !std::ranges::contains(call, argument) && uses(sel, name)) call.push_back(argument);
+    const ValueId value = call.size() == 1 ? call.front() : Terms.Make(Kind::Apply, call);
+    return {sel, value, nullptr, {}, PrintTerm(Terms, value), into};
 }
 
 std::vector<RefId> EditContext::EntryRefs(RefId route) const {

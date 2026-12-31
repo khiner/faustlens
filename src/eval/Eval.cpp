@@ -46,9 +46,6 @@ std::string Unquote(std::string_view s) {
     return out;
 }
 
-constexpr bool IsDigit(char c) { return c >= '0' && c <= '9'; }
-constexpr bool IsIdentChar(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || IsDigit(c) || c == '_'; }
-
 // Merge same-name definitions across the list; the parser groups adjacent clauses only.
 template<class Admit> FlatMap<StrId, std::vector<ValueId>> GroupClauses(const Terms &terms, std::span<const ValueId> stmts, Admit admit) {
     FlatMap<StrId, std::vector<ValueId>> out;
@@ -260,38 +257,20 @@ std::optional<double> Evaluator::EvalNumber(ValueId t, ScopeId scope) {
 // Substitute `%ident`, `%{ident}`, and `%2ident` as integers with optional field width.
 StrId Evaluator::EvalLabel(StrId raw, ScopeId scope) {
     const std::string src = Unquote(Terms.Str(raw));
-    if (src.find('%') == std::string::npos) return Circuits.Strings.Intern(src);
-
     std::string dst;
-    size_t i = 0;
-    const auto run = [&](auto accept) {
-        const size_t from = i;
-        while (i < src.size() && accept(src[i])) ++i;
-        return src.substr(from, i - from);
-    };
-    while (i < src.size()) {
-        if (src[i] != '%') {
-            dst += src[i++];
-            continue;
-        }
-        ++i;
-        const std::string format = run(IsDigit);
-        const bool braced = src[i] == '{'; // The terminating zero follows the last character.
-        if (braced) ++i;
-        const std::string ident = run(IsIdentChar);
-        if (braced ? src[i] != '}' : ident.empty()) {
-            dst += '%' + format;
-            if (braced) break;
-            continue;
-        }
-        if (braced) ++i;
-        const int32_t n = ToInt(EvalNumber(Terms.MakeLeaf(Kind::Ident, Terms.InternStr(ident)), scope).value_or(0));
+    size_t at = 0;
+    for (auto read = NextRead(src); read; read = NextRead(src, at)) {
+        dst.append(src, at, read->Begin - at);
+        // A brace that nothing closes ends the label.
+        if (read->Open) return Circuits.Strings.Intern(dst.append("%").append(read->Width));
+        const int32_t n = ToInt(EvalNumber(Terms.MakeLeaf(Kind::Ident, Terms.InternStr(read->Name)), scope).value_or(0));
         // Cap printf-style field widths to bound label length.
         int width = 0;
-        std::from_chars(format.data(), format.data() + format.size(), width);
+        std::from_chars(read->Width.data(), read->Width.data() + read->Width.size(), width);
         dst += std::format("{:{}}", n, std::min(4, width));
+        at = read->End;
     }
-    return Circuits.Strings.Intern(dst);
+    return Circuits.Strings.Intern(dst.append(src, at));
 }
 
 ValueId Evaluator::NestLambda(std::span<const ValueId> params, ValueId body) {

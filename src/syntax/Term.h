@@ -205,12 +205,39 @@ constexpr std::string_view StripQuotes(std::string_view s) {
     return s;
 }
 
+// A place where a label reads a name, as `%name`, `%2name` and `%{name}` do: its bytes, its digits and the name.
+struct LabelRead {
+    size_t Begin, End;
+    std::string_view Width, Name;
+    bool Open; // nothing closes its brace
+};
+
+// Return the first read of a label at or after an offset, or nothing.
+constexpr std::optional<LabelRead> NextRead(std::string_view label, size_t from = 0) {
+    constexpr std::string_view Digits = "0123456789", InWord = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+    for (size_t at = label.find('%', from); at != label.npos; at = label.find('%', at + 1)) {
+        const size_t digits = std::min(label.find_first_not_of(Digits, at + 1), label.size());
+        const bool braced = label.substr(digits).starts_with('{');
+        const size_t name = digits + braced, end = std::min(label.find_first_not_of(InWord, name), label.size());
+        const bool open = braced && !label.substr(end).starts_with('}');
+        if (braced || end > name) return LabelRead{at, end + (braced && !open), label.substr(at + 1, digits - at - 1), label.substr(name, end - name), open};
+    }
+    return std::nullopt;
+}
+
 // Interned syntax. Payload is a lexeme, a Prim or Tok code, or 0, and Aux holds the Variants of a statement.
 struct Terms : Arena<Terms, Kind, ValueId> {
     StringPool Strings;
+    std::vector<uint64_t> Kinds; // per term: the kinds of it and of the terms under it, as a KindMask
 
     Terms() { InternStr(""); } // Reserve id zero for the empty lexeme.
-    void Added(ValueId) {}
+    void Added(ValueId id) {
+        uint64_t kinds = KindMask({KindOf(id)});
+        for (const ValueId kid : Children(id)) kinds |= Kinds[kid];
+        Kinds.push_back(kinds);
+    }
+    // Return whether a term is of a kind, or has a term of it under it.
+    bool Has(ValueId id, Kind kind) const { return Kinds[id] >> int(kind) & 1; }
 
     ValueId MakePrim(Prim p) { return MakeLeaf(Kind::Prim, uint32_t(p)); }
 

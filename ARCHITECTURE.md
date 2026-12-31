@@ -76,13 +76,14 @@ An edit replaces one expression.
 It contains the new term, and links from parts of that term to the source text they came from.
 `SpliceContext` copies the linked text and prints the rest.
 An edit that a person typed contains their text as well, which is written as they typed it.
+An extraction also moves the text of its expression into a new definition, in a `with` of the definition or `case` rule that holds the expression.
 
 Links are necessary because equal expressions share one term.
 They record which occurrence was kept, moved, or copied.
 
 Edits have these guarantees:
 
-- Text outside the edited expression does not change.
+- Text outside the edited expression does not change, apart from the definition that an extraction adds.
 - Writing back an unchanged expression does not change the text.
 - Kept expressions keep their comments and layout. New operators copy the spacing of nearby ones.
 - Parsing the new text gives the intended program. Parentheses are only added where needed.
@@ -93,7 +94,7 @@ The parser accepts incomplete source. It turns text it cannot parse into a hole,
 
 | Function | Use |
 |---|---|
-| `EditContext` | Add, remove, retype, and rewire stages |
+| `EditContext` | Add, remove, retype, extract, and rewire stages |
 | `Expand` | Replace an expression with source for the circuit it evaluates to |
 | `DefinitionOf`, `Inside` | Find the source of a definition, without evaluating |
 | `NamesAt`, `MembersAt` | List the names that an expression at some place can use, and what the libraries in scope define |

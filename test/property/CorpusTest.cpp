@@ -27,33 +27,17 @@ ValueId ReplaceAt(Terms &t, ValueId root, std::span<const uint32_t> path, ValueI
     return t.Rebuild(root, kids);
 }
 
-struct LiteralFinder {
-    const Terms &T;
-    std::unordered_map<ValueId, bool> Memo;
-
-    bool Path(ValueId v, std::vector<uint32_t> &path) {
-        if (!Has(v)) return false;
-        while (T.KindOf(v) != Kind::Int && T.KindOf(v) != Kind::Real) {
-            const auto kids = T.Children(v);
-            for (uint32_t i = 0; i < kids.size(); ++i) {
-                if (!Has(kids[i])) continue;
-                path.push_back(i);
-                v = kids[i];
-                break;
-            }
-        }
-        return true;
+// Write the path from a term down to a number under it, or return false when it has none.
+bool LiteralPath(const Terms &t, ValueId v, std::vector<uint32_t> &path) {
+    const auto has = [&](ValueId term) { return t.Has(term, Kind::Int) || t.Has(term, Kind::Real); };
+    if (!has(v)) return false;
+    while (t.KindOf(v) != Kind::Int && t.KindOf(v) != Kind::Real) {
+        const auto kids = t.Children(v);
+        path.push_back(uint32_t(std::ranges::find_if(kids, has) - kids.begin()));
+        v = kids[path.back()];
     }
-
-    bool Has(ValueId v) {
-        if (const auto it = Memo.find(v); it != Memo.end()) return it->second;
-        Memo.emplace(v, false);
-        bool has = T.KindOf(v) == Kind::Int || T.KindOf(v) == Kind::Real;
-        for (const ValueId c : T.Children(v)) has = Has(c) || has;
-        Memo[v] = has;
-        return has;
-    }
-};
+    return true;
+}
 
 } // namespace
 
@@ -74,6 +58,25 @@ TEST_CASE("the corpus is covered by tokens, parses and round-trips, but for the 
     CHECK(accepted == 665);
 }
 
+TEST_CASE("a term is under another as its ref is, and the kinds recorded for a term are those of its ref and of the refs under that") {
+    size_t refs = 0;
+    for (const CorpusFile &f : WholeCorpus()) {
+        Terms t;
+        const RefTree tree = Parse(t, f.Text).Refs;
+        // Children come after their parent, so each ref is reached after the refs under it.
+        std::vector<uint64_t> kinds(tree.Refs.size());
+        for (RefId r = RefId(tree.Refs.size()); r-- > 0;) {
+            const ValueId v = tree.Refs[r].ValueId;
+            kinds[r] = KindMask({t.KindOf(v)});
+            for (const RefId kid : tree.Children(r)) kinds[r] |= kinds[kid];
+            const bool same = std::ranges::equal(tree.Children(r), t.Children(v), {}, [&](RefId kid) { return tree.Refs[kid].ValueId; });
+            if (!same || kinds[r] != t.Kinds[v]) FAIL(f.Relative, " ref ", r);
+        }
+        refs += tree.Refs.size();
+    }
+    CHECK(refs > 3'000'000);
+}
+
 TEST_CASE("Hippocraticness: an identity edit at every ref is byte-identical") {
     size_t refs = 0;
     for (const CorpusFile &f : WholeCorpus()) {
@@ -91,7 +94,6 @@ TEST_CASE("Hippocraticness: an identity edit at every ref is byte-identical") {
 
 TEST_CASE("Retentiveness: a changed literal leaves every other node's bytes alone") {
     const Sweep m = SweepFiles([](const CorpusFile &f, Loaded &l, Sweep &sw) {
-        LiteralFinder literals{l.Terms};
         const ValueId replacement = l.Terms.MakeLeaf(Kind::Int, l.Terms.InternStr("987654"));
         struct Rewrite {
             ValueId Value;
@@ -104,7 +106,7 @@ TEST_CASE("Retentiveness: a changed literal leaves every other node's bytes alon
             auto it = rewrites.find(t.ValueId);
             if (it == rewrites.end()) {
                 Rewrite made{t.ValueId, {}};
-                if (literals.Path(t.ValueId, made.Path)) made.Value = ReplaceAt(l.Terms, t.ValueId, made.Path, replacement);
+                if (LiteralPath(l.Terms, t.ValueId, made.Path)) made.Value = ReplaceAt(l.Terms, t.ValueId, made.Path, replacement);
                 it = rewrites.emplace(t.ValueId, std::move(made)).first;
             }
             const Rewrite &rw = it->second;
@@ -203,13 +205,12 @@ TEST_CASE("identity splices after a structural edit") {
     for (const CorpusFile &f : WholeCorpus()) {
         Loaded l(f);
         if (!l.R.Diags.empty()) continue;
-        LiteralFinder literals{l.Terms};
         const ValueId replacement = l.Terms.MakeLeaf(Kind::Int, l.Terms.InternStr("987654"));
 
         std::string once;
         for (RefId i = 0; i < l.R.Refs.Refs.size() && once.empty(); ++i) {
             std::vector<uint32_t> path;
-            if (!literals.Path(l.R.Refs.Refs[i].ValueId, path)) continue;
+            if (!LiteralPath(l.Terms, l.R.Refs.Refs[i].ValueId, path)) continue;
             const ValueId rewritten = ReplaceAt(l.Terms, l.R.Refs.Refs[i].ValueId, path, replacement);
             if (rewritten == l.R.Refs.Refs[i].ValueId) continue;
             const EditScript script = l.Ctx->Splice(i, rewritten);

@@ -21,7 +21,8 @@ struct Edit {
     // User-facing refusal reason when Target is NoRef.
     const char *Declined = nullptr;
     std::vector<SourceLink> Links;
-    std::string Spelling; // the text that a person typed for the value, which is written in place of a print of it
+    std::string Spelling; // the text to write for the value as it is: what a person typed, or the call that Extract writes
+    RefId Into = NoRef; // of an extraction: the `with` that gets the new definition, or the definition or `case` rule that gets a `with` for it
 
     explicit operator bool() const { return Target != NoRef; }
 };
@@ -39,11 +40,11 @@ constexpr bool IsLabelled(Kind k) { return k >= Kind::Button && k <= Kind::Sound
 struct EditContext {
     Terms &Terms;
     const RefTree &Refs;
-    std::vector<RefId> ParentOf;
 
-    EditContext(faustlens::Terms &, const RefTree &);
-
-    RefId Parent(RefId r) const { return r < ParentOf.size() ? ParentOf[r] : NoRef; }
+    RefId Parent(RefId r) const {
+        const auto path = Refs.PathTo(r);
+        return path.size() < 2 ? NoRef : path[path.size() - 2];
+    }
 
     // Combine the selection and stage under a connective, using the parent to avoid redundant grouping.
     Edit Compose(RefId sel, Kind comp, uint8_t form, Side, ValueId stage = NoTerm);
@@ -53,6 +54,11 @@ struct EditContext {
 
     // Replace the selection with the expression that the text spells, written as the text writes it.
     Edit Retext(RefId sel, std::string_view text);
+
+    // Replace the selection with a call of a new identifier, and define the identifier as the selection in the nearest `with` around it.
+    // A definition or a `case` rule that is nearer gets a `with` of its own.
+    // A lambda parameter or an iteration index that the selection uses, and that is bound nearer than that `with`, is a parameter of the new definition.
+    Edit Extract(RefId sel, std::string_view identifier);
 
     // Return the child indices from the root of the refs to the part of an edit's value that no source gives, such as the stage that Compose adds.
     // They lead to that part in a parse of the edited text. Empty when a source gives every part.

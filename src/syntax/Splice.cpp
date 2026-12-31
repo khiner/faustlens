@@ -238,6 +238,60 @@ struct SpliceSink : Sink {
     }
 };
 
+// Return the blanks that the line of an offset begins with.
+std::string_view LineIndent(const SpliceContext &sc, uint32_t at) {
+    const std::string_view line = sc.Src.substr(*std::prev(std::ranges::upper_bound(sc.LineStarts, at)));
+    return line.substr(0, line.find_first_not_of(" \t"));
+}
+
+// Write source for another line: each later line begins with the blanks of that line, in place of as many as the line of the source begins with.
+std::string Moved(const SpliceContext &sc, uint32_t begin, uint32_t end, std::string_view to) {
+    const std::string_view from = LineIndent(sc, begin);
+    std::string out;
+    for (auto it = std::ranges::lower_bound(sc.Tokens, begin, {}, &Token::Begin); it != sc.Tokens.end() && it->Begin < end; ++it) {
+        const std::string_view text = sc.Src.substr(it->Begin, it->End - it->Begin);
+        // A line that begins inside a string or a comment is left as it is, and so is a line of blanks.
+        const size_t line = it->Kind == Tok::Whitespace ? text.rfind('\n') : text.npos;
+        if (line == text.npos) out += text;
+        else out.append(text.substr(0, line + 1)).append(to).append(text.substr(std::min(line + 1 + from.size(), text.size())));
+    }
+    return out;
+}
+
+// Write the definition of an extraction: the text of the target, under the call that takes its place.
+Replacement Definition(const SpliceContext &sc, const Edit &edit) {
+    const std::string_view src = sc.Src;
+    const TermRef &stage = sc.Refs.Refs[edit.Target], &into = sc.Refs.Refs[edit.Into];
+    const auto blank = [&](uint32_t begin, uint32_t end) { return src.substr(begin, end - begin).find_first_not_of(" \t\r\n") == src.npos; };
+    // Parentheses go, unless they hold a comment beside the expression.
+    const bool bare = stage.OuterBegin == stage.SpanBegin || (blank(stage.OuterBegin + 1, stage.SpanBegin) && blank(stage.SpanEnd, stage.OuterEnd - 1));
+    const uint32_t begin = bare ? stage.SpanBegin : stage.OuterBegin, end = bare ? stage.SpanEnd : stage.OuterEnd;
+    const auto define = [&](std::string_view indent) { return std::format("{} = {};", edit.Spelling, Moved(sc, begin, end, indent)); };
+
+    // A new line ends as the lines of the source do, and begins with a tab more where the source has lines that begin with tabs.
+    const std::string_view nl = src.contains("\r\n") ? "\r\n" : "\n", step = src.contains("\n\t") ? "\t" : "    ";
+    const auto parts = sc.Refs.Children(edit.Into);
+    const TermRef &last = sc.Refs.Refs[parts.back()];
+    if (sc.Terms.KindOf(into.ValueId) != Kind::With) {
+        // A definition that begins its line gets a `with` on lines of its own.
+        const std::string_view indent = LineIndent(sc, into.SpanBegin);
+        if (indent.data() + indent.size() != src.data() + into.SpanBegin) return {last.OuterEnd, last.OuterEnd, std::format(" with {{ {} }}", define(indent))};
+        return {last.OuterEnd, last.OuterEnd, std::format("{2}{0}with {{{2}{0}{3}{1}{2}{0}}}", indent, define(std::format("{}{}", indent, step)), nl, step)};
+    }
+    const std::string_view indent = LineIndent(sc, last.OuterBegin);
+    if (parts.size() == 1) return {into.SpanEnd - 1, into.SpanEnd - 1, std::format(" {} ", define(indent))};
+    // The comments on the line of the last definition stay with it.
+    uint32_t at = last.OuterEnd;
+    bool commented = false;
+    for (auto it = std::ranges::lower_bound(sc.Tokens, at, {}, &Token::Begin); it != sc.Tokens.end() && IsTrivia(it->Kind); ++it) {
+        if (it->Kind == Tok::Whitespace && src.substr(it->Begin, it->End - it->Begin).contains('\n')) break;
+        if (IsComment(it->Kind)) at = it->End, commented = it->Kind == Tok::LineComment;
+    }
+    // The new definition is as far from the last one as that is from what precedes it, and on a line after a line comment.
+    const std::string_view before = src.substr(0, last.OuterBegin), gap = before.substr(before.find_last_not_of(" \t\r\n") + 1);
+    return {at, at, std::format("{}{}{}", commented && !gap.contains('\n') ? nl : "", gap, define(indent))};
+}
+
 } // namespace
 
 std::string ApplyScript(std::string_view src, const EditScript &script) {
@@ -327,7 +381,9 @@ EditScript SpliceContext::Splice(const Edit &edit) const {
         std::string text = parens ? std::format("({})", edit.Spelling) : edit.Spelling;
         if (WouldFuse(TokenEndingAt(*this, at.OuterBegin), text)) text.insert(text.begin(), ' ');
         if (WouldFuse(text, Src.substr(at.OuterEnd))) text += ' ';
-        return {{at.OuterBegin, at.OuterEnd, std::move(text)}};
+        EditScript script{{at.OuterBegin, at.OuterEnd, std::move(text)}};
+        if (edit.Into < Refs.Refs.size()) script.push_back(Definition(*this, edit));
+        return script;
     }
     const auto unchanged = [&](const SourceLink &link) {
         RefId r = edit.Target;

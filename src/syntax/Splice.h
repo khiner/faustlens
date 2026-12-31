@@ -49,6 +49,7 @@ struct SpliceContext {
     // Use explicit links to retain, relocate, or copy source occurrences.
     // An operator that already follows an operand keeps its text, and a new one is spaced like its neighbours.
     // An edit with a spelling writes that text, in parentheses where the target's place needs them.
+    // An extraction also writes its definition: after the last one of its `with`, or in a new `with` after the body of its definition.
     EditScript Splice(const Edit &) const;
 
     uint32_t LeadOf(const Gap &) const;

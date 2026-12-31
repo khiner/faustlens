@@ -12,7 +12,7 @@ Loaded::Loaded(const CorpusFile &f) : R(Parse(Terms, f.Text)) {
 
 bool Loaded::AcceptsExpression(RefId i) const {
     if (!IsExpression(Terms.KindOf(R.Refs.Refs[i].ValueId))) return false;
-    const RefId p = Ed->ParentOf[i];
+    const RefId p = Ed->Parent(i);
     return p == NoRef || Terms.KindOf(R.Refs.Refs[p].ValueId) != Kind::Waveform;
 }
 

@@ -118,6 +118,162 @@ TEST_CASE("delete is declined where no composition holds the stage") {
     CHECK(f.Ed->Delete(f.RefFor("1")).Declined != nullptr);
 }
 
+namespace {
+
+// Return a program after one of its stages is extracted as `x`.
+std::string Extracted(const char *source, std::string_view stage) {
+    File f(source);
+    return f.After(f.Ed->Extract(f.RefFor(stage), "x"));
+}
+
+// Return why an extraction is declined, or nothing when it is not.
+std::string Declined(const char *source, std::string_view stage, std::string_view identifier) {
+    File f(source);
+    const Edit e = f.Ed->Extract(f.RefFor(stage), identifier);
+    return e ? "" : e.Declined;
+}
+
+} // namespace
+
+TEST_CASE("an extracted stage is defined in a new `with`, which is on lines of its own when its definition begins a line") {
+    CHECK(Extracted("process = a : b;", "a") == "process = x : b\nwith {\n    x = a;\n};");
+    CHECK(Extracted("process = a : b;", "a : b") == "process = x\nwith {\n    x = a : b;\n};");
+    CHECK(Extracted("process =\n    a : b; // done", "b") == "process =\n    a : x\nwith {\n    x = b;\n}; // done");
+    CHECK(Extracted("process = p with { p = a : b; };", "b") == "process = p with { p = a : x with { x = b; }; };");
+    CHECK(Extracted("process = p\nwith {\n    p = a : b;\n};", "b") == "process = p\nwith {\n    p = a : x\n    with {\n        x = b;\n    };\n};");
+    CHECK(Extracted("process = y letrec { 'y = a : b; };", "a") == "process = y letrec { 'y = x : b with { x = a; }; };");
+    // A rule of a `case` gets a `with` as a definition does, which sees what the patterns of the rule bind.
+    CHECK(Extracted("f = case { (a, 0) => a; (-a, (b, c)) => a * c; };", "a * c") == "f = case { (a, 0) => a; (-a, (b, c)) => x with { x = a * c; }; };");
+    CHECK(Extracted("f = case {\n    (a) => a : b;\n};", "b") == "f = case {\n    (a) => a : x\n    with {\n        x = b;\n    };\n};");
+    CHECK(
+        Extracted("f = case { (a) => par(i, 2, a + i) with { k = 1; }; };", "a + i") == "f = case { (a) => par(i, 2, x(i)) with { k = 1; x(i) = a + i; }; };"
+    );
+    // The new lines end as the lines of the source do, and begin with tabs where lines of the source do.
+    CHECK(Extracted("process = a : b;\r\nb = _;\r\n", "a") == "process = x : b\r\nwith {\r\n    x = a;\r\n};\r\nb = _;\r\n");
+    CHECK(Extracted("process = p\nwith {\n\tp = a : b;\n};", "b") == "process = p\nwith {\n\tp = a : x\n\twith {\n\t\tx = b;\n\t};\n};");
+    CHECK(Extracted("process = a : b with { b = 2; // two\r\n};", "a") == "process = x : b with { b = 2; // two\r\n x = a;\r\n};");
+}
+
+TEST_CASE("an extracted stage is defined after the last definition of the `with` around it, as far from it as that one is from what precedes it") {
+    CHECK(Extracted("process = a : b with { b = 2; };", "a") == "process = x : b with { b = 2; x = a; };");
+    CHECK(Extracted("process = a : b with {b = 2;};", "a") == "process = x : b with {b = 2;x = a;};");
+    CHECK(Extracted("process = a : b\nwith {\n    c = 1;\n\n    b = 2;\n};", "a") == "process = x : b\nwith {\n    c = 1;\n\n    b = 2;\n\n    x = a;\n};");
+    CHECK(Extracted("process = hgroup(\"g\", a : b) with {};", "a") == "process = hgroup(\"g\", x : b) with { x = a; };");
+    // The comments on the line of the last definition stay with it.
+    CHECK(Extracted("process = a : b\nwith {\n    b = 2; // two\n};", "a") == "process = x : b\nwith {\n    b = 2; // two\n    x = a;\n};");
+    CHECK(Extracted("process = a : b with { b = 2; /* two */ };", "a") == "process = x : b with { b = 2; /* two */ x = a; };");
+    CHECK(Extracted("process = a : b with { b = 2; // two\n};", "a") == "process = x : b with { b = 2; // two\n x = a;\n};");
+    CHECK(Extracted("process = a : b\nwith {\n    b = 2;\n    // end\n};", "a") == "process = x : b\nwith {\n    b = 2;\n    x = a;\n    // end\n};");
+}
+
+TEST_CASE("an extracted stage keeps its comments and the layout of its lines, and loses the parentheses that only hold it") {
+    CHECK(Extracted("process = (a : b) : c;", "a : b") == "process = x : c\nwith {\n    x = a : b;\n};");
+    CHECK(Extracted("process = ( a /* one */ : b ) : c;", "a /* one */ : b") == "process = x : c\nwith {\n    x = a /* one */ : b;\n};");
+    CHECK(Extracted("process = ( // one\n a : b) : c;", "a : b") == "process = x : c\nwith {\n    x = ( // one\n     a : b);\n};");
+    CHECK(Extracted("process = (a : b /* one */) : c;", "a : b") == "process = x : c\nwith {\n    x = (a : b /* one */);\n};");
+    // A later line begins as far in as the definition, plus what it had more than the line of the stage.
+    CHECK(Extracted("process = a : (b\n    : c)\nwith {\n    d = 1;\n};", "b\n    : c") == "process = a : x\nwith {\n    d = 1;\n    x = b\n        : c;\n};");
+    CHECK(
+        Extracted("process = p\nwith {\n    p = a : (b\n  : c);\n};", "b\n  : c") ==
+        "process = p\nwith {\n    p = a : x\n    with {\n        x = b\n        : c;\n    };\n};"
+    );
+    // Each later line of the stage begins as far in from its definition as it did from the line that the stage was on.
+    CHECK(Extracted("process = a : (b\n\n    : c);", "b\n\n    : c") == "process = a : x\nwith {\n    x = b\n\n        : c;\n};");
+    // A line that begins inside a string is part of the string.
+    CHECK(
+        Extracted("process = a : vgroup(\"one\ntwo\",\nb);", "vgroup(\"one\ntwo\",\nb)") == "process = a : x\nwith {\n    x = vgroup(\"one\ntwo\",\n    b);\n};"
+    );
+    CHECK(
+        Extracted(
+            "process = p\nwith {\n    p = hgroup(\"g\",\n        a\n            : b\n\n            : c);\n    q = 1;\n};",
+            "a\n            : b\n\n            : c"
+        ) == "process = p\nwith {\n    p = hgroup(\"g\",\n        x)\n    with {\n        x = a\n            : b\n\n            : c;\n    };\n    q = 1;\n};"
+    );
+    CHECK(
+        Extracted("process = p with {\n\tp = f(\n\t\ta,\n\t\tb);\n};", "f(\n\t\ta,\n\t\tb)") ==
+        "process = p with {\n\tp = x\n\twith {\n\t\tx = f(\n\t\t\ta,\n\t\t\tb);\n\t};\n};"
+    );
+}
+
+TEST_CASE("an extracted stage takes as parameters the names that it uses and that are bound between it and its definition") {
+    CHECK(Extracted("process = par(i, 4, f(i) : g);", "f(i) : g") == "process = par(i, 4, x(i))\nwith {\n    x(i) = f(i) : g;\n};");
+    CHECK(Extracted("process = par(i, 4, f(i) : g);", "g") == "process = par(i, 4, f(i) : x)\nwith {\n    x = g;\n};");
+    CHECK(Extracted("f(i) = par(i, i + 1, g);", "i + 1") == "f(i) = par(i, x, g)\nwith {\n    x = i + 1;\n};");
+    CHECK(Extracted("process = par(i, 2, par(i, 3, -i));", "-i") == "process = par(i, 2, par(i, 3, x(i)))\nwith {\n    x(i) = -i;\n};");
+    CHECK(
+        Extracted("process = par(i, 2, \\(j, k).(-k : f(i)));", "-k : f(i)") == "process = par(i, 2, \\(j, k).(x(i,k)))\nwith {\n    x(i,k) = -k : f(i);\n};"
+    );
+    CHECK(
+        Extracted("process = \\(j, k).(par(i, 2, -k : f(i)));", "-k : f(i)") == "process = \\(j, k).(par(i, 2, x(k,i)))\nwith {\n    x(k,i) = -k : f(i);\n};"
+    );
+    // An environment looks up a member that it does not define around where it is written.
+    CHECK(
+        Extracted("process = par(i, 2, environment { y = 1; }.i);", "environment { y = 1; }.i") ==
+        "process = par(i, 2, x(i))\nwith {\n    x(i) = environment { y = 1; }.i;\n};"
+    );
+    CHECK(Extracted("process = par(i, 2, \\(e).(e.i)(a));", "e.i") == "process = par(i, 2, \\(e).(x(e))(a))\nwith {\n    x(e) = e.i;\n};");
+    CHECK(
+        Extracted("process = par(i, 2, par(j, 2, hslider(\"gain %2j\", 0, 0, 1, 0.1)));", "hslider(\"gain %2j\", 0, 0, 1, 0.1)") ==
+        "process = par(i, 2, par(j, 2, x(j)))\nwith {\n    x(j) = hslider(\"gain %2j\", 0, 0, 1, 0.1);\n};"
+    );
+    CHECK(
+        Extracted("process = par(i, 2, [\"gain %i\" : * -> g]);", "[\"gain %i\" : * -> g]") ==
+        "process = par(i, 2, x(i))\nwith {\n    x(i) = [\"gain %i\" : * -> g];\n};"
+    );
+    // A `with` is inside its definition, and sees the parameters of that.
+    // A label that reads `index` does not read `i`.
+    CHECK(
+        Extracted("process = par(i, 2, hslider(\"g %index\", 0, 0, 1, 0.1));", "hslider(\"g %index\", 0, 0, 1, 0.1)") ==
+        "process = par(i, 2, x)\nwith {\n    x = hslider(\"g %index\", 0, 0, 1, 0.1);\n};"
+    );
+    CHECK(Extracted("f(n) = n : a;", "n : a") == "f(n) = x\nwith {\n    x = n : a;\n};");
+    CHECK(Extracted("f(n) = par(n, 2, -n) : a with { a = 1; };", "-n") == "f(n) = par(n, 2, x(n)) : a with { a = 1; x(n) = -n; };");
+}
+
+TEST_CASE("an extraction is declined for a word that is not a new identifier, and for what is not a stage of a definition") {
+    const char *source = "f(n) = a : par(i, 2, b) : vgroup(\"%3z%{k}\", d) with { c = waveform{1, 2}; h = case { (0) => m; }; };";
+    for (const char *word : {"", "2", "a b", "c.d", "+", "_", "\"c\""}) CHECK(Declined(source, "a", word) == "this is not an identifier");
+    for (const char *word : {"par", "sin", "with"}) CHECK(Declined(source, "a", word) == "this is a keyword");
+    // The `with` defines `c`, its expression uses `a`, a label reads `z` and `k`, a definition uses `m`, and `i` is bound around `b`.
+    for (const char *word : {"c", "a", "z", "k", "m"}) CHECK(Declined(source, "d", word) == "this identifier is already used here");
+    CHECK(Declined(source, "b", "i") == "this identifier is already used here");
+    CHECK(Declined(source, "a", "i") == "");
+    CHECK(Declined(source, "a", " e ") == "");
+    CHECK(Declined(source, "n", "e") == "this is part of a pattern");
+    CHECK(Declined(source, "0", "e") == "this is part of a pattern");
+    CHECK(Declined(source, "1", "e") == "a waveform holds numbers, not stages");
+    File f(source);
+    CHECK(std::string(f.Ed->Extract(f.R.Refs.Root(), "e").Declined) == "not an expression");
+
+    // A definition that gets a `with` must not use the identifier as a parameter either.
+    CHECK(Declined("f(n) = a : b;", "a", "n") == "this identifier is already used here");
+    // A `with` inside a pattern is part of the pattern.
+    CHECK(Declined("f((p with { b = 1; })) = c;", "p", "e") == "this is part of a pattern");
+    CHECK(Declined("f = case { ((p with { b = 1; })) => c; };", "p", "e") == "this is part of a pattern");
+    // An environment that is written where the definition would be looks up `h.x` there, wherever the access is written.
+    CHECK(Declined("h = e with { e = environment { y = 1; }; };\nprocess = h.x : a;", "e", "x") == "this identifier is already used here");
+    CHECK(Declined("h = e with { e = environment { y = 1; }; };\nprocess = h.x : a;", "e", "y") == "");
+    CHECK(Declined("h = e with { e = environment { y = 1; }; };\nprocess = h.x : a;", "a", "x") == "");
+    // What a `letrec` defines recursively is seen in the expression before it, and is not passed as an argument.
+    CHECK(Declined("process = a letrec { 'y = b; where w = 3; };", "a", "y") == "this identifier is already used here");
+    CHECK(Declined("process = a letrec { 'y = b; where w = 3; };", "a", "w") == "");
+    CHECK(Declined("process = y : a letrec { 'y = b; where w = 3; };", "y : a", "e") == "this uses what a `letrec` or a `[...]` defines");
+    CHECK(Declined("process = w : a letrec { 'y = b; where w = 3; };", "w : a", "e") == "");
+    // What a `[...]` defines replaces a definition of the same identifier in the scope of the value that it modifies.
+    CHECK(Declined("f = \\(c).(c + d);\nprocess = f[k = 5;];", "c + d", "k") == "this identifier is already used here");
+    CHECK(Declined("f = \\(c).(c + d);\nprocess = f[k = 5;];", "c + d", "e") == "");
+    CHECK(Declined("f = \\(b).(\\(c).(c + k));\nprocess = f(1)[k = 5;];", "c + k", "e") == "this uses what a `letrec` or a `[...]` defines");
+    CHECK(Declined("f = \\(c).(c + d);\ng = f : a;\nprocess = f[k = 5;], g;", "f : a", "e") == "");
+    // A definition is not written beside one that does not parse.
+    Terms terms;
+    const ParseResult open = Parse(terms, "process = a : b with { b = 2; c = };");
+    const auto head = std::ranges::find_if(open.Refs.Refs, [&](const TermRef &r) { return terms.KindOf(r.ValueId) == Kind::Seq; });
+    CHECK(std::string(EditContext(terms, open.Refs).Extract(RefId(head - open.Refs.Refs.begin()), "e").Declined) == "a definition here does not parse");
+
+    const ParseResult alone = ParseExpression(f.Terms, "a : b");
+    CHECK(std::string(EditContext(f.Terms, alone.Refs).Extract(alone.Refs.Root(), "e").Declined) == "no definition holds this");
+}
+
 TEST_CASE("change a literal: the siblings are never reprinted") {
     File f("process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.1);");
     CHECK(f.After(f.Ed->Retext(f.RefFor("0.1"), "0.01")) == "process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.01);");
