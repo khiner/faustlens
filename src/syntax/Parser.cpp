@@ -3,6 +3,8 @@
 #include "syntax/Prec.h"
 
 #include <cassert>
+#include <map>
+#include <optional>
 
 namespace faustlens {
 namespace {
@@ -26,6 +28,8 @@ bool FrameStopsBefore(Frame f, Tok t) {
 
 constexpr bool IsOpener(Tok t) { return t == Tok::LPar || t == Tok::LBraq || t == Tok::LCroc; }
 constexpr bool IsCloser(Tok t) { return t == Tok::RPar || t == Tok::RBraq || t == Tok::RCroc; }
+// What ends an expression or a list of them: a closing bracket or tag, `;` and `,`.
+constexpr bool Ends(Tok t) { return IsCloser(t) || t == Tok::EndDef || t == Tok::Par || t == Tok::EEqn || t == Tok::EDgm || t == Tok::EDoc; }
 
 struct Built {
     ValueId V = NoTerm;
@@ -100,6 +104,9 @@ struct Parser {
     uint32_t Depth = 0;
     std::vector<Frame> Frames;
     std::vector<Built> Orphans; // built nodes without a parent yet, for recovery holes
+    bool Incomplete = false; // the item being parsed is missing a token or an operand, and parsing continued past it
+    std::vector<uint32_t> Heads; // the first token of each clause of the items being parsed
+    std::map<uint32_t, uint32_t> Cuts; // by the first token of a malformed item, the token of the later definition that ends it
 
     Parser(faustlens::Terms &t, std::string_view s, uint32_t f) : Terms(t), Src(s), File(f) {
         LexResult lex = Lex(Src);
@@ -123,6 +130,10 @@ struct Parser {
         out.Tokens = std::move(Tokens);
         SortAndDedupe(Diags);
         out.Diags = std::move(Diags);
+        const auto unread = [&](const TermRef &r) {
+            return Terms.KindOf(r.ValueId) == Kind::Hole && Terms.Get(r.ValueId).Form == uint8_t(HoleForm::Unreadable);
+        };
+        out.HasUnreadable = !out.Diags.empty() && std::ranges::any_of(out.Refs.Refs, unread);
         return out;
     }
 
@@ -136,11 +147,14 @@ struct Parser {
         while (Cur < Tokens.size() && IsTrivia(Tokens[Cur].Kind)) ++Cur;
     }
     Tok Peek() const { return Tokens[Cur].Kind; }
-    Tok PeekNext() const {
-        uint32_t i = Cur + 1;
-        while (i < Tokens.size() && IsTrivia(Tokens[i].Kind)) ++i;
-        return i < Tokens.size() ? Tokens[i].Kind : Tok::Eof;
+    // The token after one, past blanks and comments.
+    uint32_t After(uint32_t i) const {
+        do ++i;
+        while (i < Tokens.size() && IsTrivia(Tokens[i].Kind));
+        return i;
     }
+    Tok KindAt(uint32_t i) const { return i < Tokens.size() ? Tokens[i].Kind : Tok::Eof; }
+    Tok PeekNext() const { return KindAt(After(Cur)); }
     bool At(Tok t) const { return Peek() == t; }
     uint32_t Begin() const { return Tokens[Cur].Begin; }
     uint32_t End() const { return Tokens[Cur].End; }
@@ -156,12 +170,23 @@ struct Parser {
         Bump();
         return true;
     }
+    // A missing token that ends an expression is reported and parsing continues, so that the item keeps its tree.
     void Expect(Tok t) {
-        if (!Accept(t)) Fail();
+        if (Accept(t)) return;
+        if (!Ends(t)) Fail();
+        Lack();
+    }
+    void Unexpected() {
+        Diags.push_back({.Code = Code::SynUnexpectedToken, .File = File, .Begin = Begin(), .End = End(), .Payload = std::string(TokenName(Peek()))});
     }
     [[noreturn]] void Fail() {
-        Diags.push_back({.Code = Code::SynUnexpectedToken, .File = File, .Begin = Begin(), .End = End(), .Payload = std::string(TokenName(Peek()))});
+        Unexpected();
         throw ParseError{};
+    }
+    // Report what is missing here, and continue.
+    void Lack() {
+        Unexpected();
+        Incomplete = true;
     }
     [[noreturn]] void FailWith(Code code) {
         Diags.push_back({.Code = code, .File = File, .Begin = Begin(), .End = End()});
@@ -186,7 +211,8 @@ struct Parser {
         const ValueId v = Terms.Make(k, form, payload, variants, ids);
         const RefId r = Refs.Add(v, begin, end, kids);
         assert(Orphans.size() >= kids.size());
-        Orphans.resize(Orphans.size() - kids.size());
+        // Not `resize`, which the compiler calls here instead of inlining once it is also used where an item is parsed again.
+        Orphans.erase(Orphans.end() - ptrdiff_t(kids.size()), Orphans.end());
         const Built b{v, r};
         Orphans.push_back(b);
         return b;
@@ -212,6 +238,12 @@ struct Parser {
         Bump();
         return s;
     }
+    // Take the member after a dot or the first argument of a keyword, which is empty when missing.
+    StrId LexemeIfWritten(Tok t) {
+        if (At(t)) return ExpectLexeme(t);
+        Lack();
+        return Terms.InternStr("");
+    }
     Built ExpectLeaf(Tok t, Kind k) {
         if (!At(t)) Fail();
         return LeafHere(k);
@@ -225,44 +257,108 @@ struct Parser {
         return false;
     }
 
-    std::pair<uint32_t, uint32_t> Sync() {
+    // Skip the rest of an unreadable item.
+    void Sync() {
         const Frame frame = Frames.back();
-        const uint32_t from = Begin();
-        uint32_t to = from;
         int nesting = 0; // Match synchronization tokens only at the entry bracket depth.
         while (!At(Tok::Eof)) {
             const Tok t = Peek();
             if (nesting == 0) {
                 if (StopsHere(t)) break;
                 if (FrameConsumes(frame, t)) {
-                    to = End();
                     Bump();
                     break;
                 }
             }
             if (IsOpener(t)) ++nesting;
             else if (IsCloser(t) && nesting > 0) --nesting;
-            to = End();
             Bump();
         }
-        return {from, to};
     }
 
-    // Keep the children completed since the item began.
-    Built MakeHole(size_t first_orphan) {
-        const auto [from, to] = Sync();
-        const std::vector<Built> kids(Orphans.begin() + first_orphan, Orphans.end());
-        return Node(Kind::Hole, 0, 0, Terms.InternStr(Src.substr(from, to - from)), kids, from, to);
+    // Return whether a definition begins at a token: with a word that `=` follows, or that parameters and `=` follow.
+    bool HeadAt(uint32_t i) const {
+        if (Tokens[i].Kind != Tok::Ident) return false;
+        uint32_t after = After(i);
+        if (KindAt(after) == Tok::LPar) {
+            int open = 0;
+            do {
+                open += (Tokens[after].Kind == Tok::LPar) - (Tokens[after].Kind == Tok::RPar);
+                after = After(after);
+            } while (open > 0 && KindAt(after) != Tok::Eof);
+        }
+        return KindAt(after) == Tok::Def;
+    }
+    // Return where a later definition, import or declaration begins among the tokens that an item took, or their end.
+    // The heads that were read as those of the item's own clauses are not one, and neither is a definition in a list of them inside the item.
+    uint32_t NextHead(uint32_t from, uint32_t to, std::span<const uint32_t> own) const {
+        int lists = 0; // the braces and brackets that are open, from the first that opens a list of definitions
+        Tok before = Tok::Eof;
+        for (uint32_t i = from; i < to; before = Tokens[i].Kind, i = After(i)) {
+            const Tok t = Tokens[i].Kind;
+            if (t == Tok::LBraq || t == Tok::LCroc)
+                lists += lists > 0 || t == Tok::LCroc || before == Tok::With || before == Tok::LetRec || before == Tok::Environment;
+            else if (t == Tok::RBraq || t == Tok::RCroc) lists -= lists > 0;
+            else if (lists == 0 && i != from && (t == Tok::Import || t == Tok::Declare || (HeadAt(i) && !std::ranges::contains(own, i)))) return i;
+        }
+        return to;
     }
 
-    template<class Stop, class Item> void ParseItems(std::vector<Built> &out, Stop stop, Item item) {
+    // Where an item begins: what is put back to parse it again.
+    struct ItemStart {
+        uint32_t Cur, Begin, LastEnd;
+        size_t Orphans, Items, Diags, Refs, Pool, Heads;
+    };
+    // Parse one item, and return the form of its Hole when it is malformed. An unreadable item is skipped.
+    template<class Item> std::optional<HoleForm> ParseItem(const Item &item) {
+        Incomplete = false;
+        try {
+            item();
+        } catch (const ParseError &) {
+            Sync();
+            return HoleForm::Unreadable;
+        }
+        return Incomplete ? std::optional(HoleForm::Incomplete) : std::nullopt;
+    }
+    // Make a Hole of a malformed item: see HoleForm. The form is that of the first try, if one was made.
+    // In a list of definitions such an item ends before a later definition: it is parsed again with the text ending there.
+    template<class Item> [[gnu::noinline]] void Mend(std::vector<Built> &out, const ItemStart &start, std::optional<HoleForm> form, const Item &item) {
+        // An item inside one that is parsed again ends where it did, without the search.
+        auto cut = Cuts.find(start.Cur);
+        if (cut == Cuts.end()) {
+            if (!form && !(form = ParseItem(item))) return;
+            const bool defines = Frames.back() == Frame::StmtList || Frames.back() == Frame::DefList;
+            if (const uint32_t head = defines ? NextHead(start.Cur, Cur, std::span(Heads).subspan(start.Heads)) : Cur; head != Cur)
+                cut = Cuts.emplace(start.Cur, head).first;
+        }
+        if (cut != Cuts.end()) {
+            Cur = start.Cur, LastEnd = start.LastEnd;
+            Orphans.resize(start.Orphans), out.resize(start.Items), Diags.resize(start.Diags), Refs.Refs.resize(start.Refs), Refs.Pool.resize(start.Pool);
+            const Tok hidden = std::exchange(Tokens[cut->second].Kind, Tok::Eof);
+            form = ParseItem(item);
+            Tokens[cut->second].Kind = hidden;
+            if (!form) return;
+        }
+        out.resize(start.Items);
+        const std::vector<Built> kids(Orphans.begin() + start.Orphans, Orphans.end());
+        const uint32_t end = std::max(start.Begin, LastEnd);
+        // Only an unreadable item keeps its text: an incomplete one keeps the item, and can hold the rest of the file.
+        const std::string_view text = *form == HoleForm::Unreadable ? Src.substr(start.Begin, end - start.Begin) : std::string_view();
+        out.push_back(Node(Kind::Hole, uint8_t(*form), 0, Terms.InternStr(text), kids, start.Begin, end));
+    }
+
+    // Parse the items of a list. This is kept out of the function that parses expressions, which runs for each of them.
+    template<class Stop, class Item> [[gnu::noinline]] void ParseItems(std::vector<Built> &out, Stop stop, Item item) {
         while (!At(Tok::Eof) && !stop()) {
-            const uint32_t before = Cur;
-            const size_t orphans = Orphans.size();
-            try {
-                item();
-            } catch (const ParseError &) { out.push_back(MakeHole(orphans)); }
-            if (Cur == before) Bump();
+            const ItemStart start{Cur, Begin(), LastEnd, Orphans.size(), out.size(), Diags.size(), Refs.Refs.size(), Refs.Pool.size(), Heads.size()};
+            const bool around = Incomplete;
+            // Once an item has ended before a later definition, `Mend` makes the first try too: it knows where an item that is parsed again ends.
+            std::optional<HoleForm> form;
+            if (!Cuts.empty() || (form = ParseItem(item))) [[unlikely]]
+                Mend(out, start, form, item);
+            Heads.resize(start.Heads);
+            Incomplete = around;
+            if (Cur == start.Cur) Bump();
         }
     }
 
@@ -334,6 +430,7 @@ struct Parser {
     // Parameters can be patterns.
     Built ParseClause(StrId &name) {
         const uint32_t begin = Begin();
+        Heads.push_back(Cur);
         name = ExpectLexeme(Tok::Ident);
         std::vector<Built> kids;
         if (Accept(Tok::LPar)) ParseArgsInto(kids);
@@ -433,8 +530,9 @@ struct Parser {
 
     Built ParseExpr(uint16_t min_bp, Level level) {
         const DepthGuard guard(*this);
-        const uint32_t begin = Begin();
         Built lhs = ParsePrimary();
+        // A missing operand begins before the next token.
+        const uint32_t begin = Refs.Refs[lhs.R].OuterBegin;
         for (;;) {
             const Tok t = Peek();
             const OpRow &row = RowOf(t);
@@ -455,7 +553,7 @@ struct Parser {
         std::vector<Built> kids{lhs};
         if (row.Shape == OpShape::Suffix) Expect(Tok::LBraq);
         switch (row.Kind) {
-            case Kind::Access: member = ExpectLexeme(Tok::Ident); break;
+            case Kind::Access: member = LexemeIfWritten(Tok::Ident); break;
             case Kind::Apply: ParseArgsInto(kids); break;
             case Kind::ModifLocalDef: ParseDefListInto(kids, Tok::RCroc); break;
             case Kind::With: ParseDefListInto(kids, Tok::RBraq); break;
@@ -541,7 +639,11 @@ struct Parser {
         const uint32_t begin = Begin();
         const Tok t = Peek();
         const Prim p = PrimForToken(t);
-        if (p == Prim::Count_) Fail();
+        // A missing operand is an empty Hole, after the text before it.
+        if (p == Prim::Count_) {
+            Lack();
+            return Node(Kind::Hole, uint8_t(HoleForm::Missing), 0, Terms.InternStr(""), {}, LastEnd, LastEnd);
+        }
         const auto form = uint8_t(t == Tok::PowFun ? PowSpelling::Fun : PowSpelling::Caret);
         Bump();
         return Node(Kind::Prim, form, 0, uint32_t(p), {}, begin);
@@ -694,7 +796,7 @@ struct Parser {
     Built ParseCall(const CallRow &call, Tok t, uint32_t begin) {
         Bump();
         Expect(Tok::LPar);
-        const StrId name = ExpectLexeme(call.Name);
+        const StrId name = LexemeIfWritten(call.Name);
         std::vector<Built> kids;
         for (size_t i = 0; i < call.Args; ++i) {
             Expect(Tok::Par);

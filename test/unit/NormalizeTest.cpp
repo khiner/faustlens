@@ -119,7 +119,7 @@ TEST_CASE("recursive groups follow the real recursion structure") {
     CHECK(split.Count(SigKind::Rec) == 2);
     for (const SigId out : split.Outs) REQUIRE(split.Sigs.KindOf(out) == SigKind::Delay);
     CHECK(split.Sigs.Child(split.Sigs.Child(split.Outs[0], 0), 0) != split.Sigs.Child(split.Sigs.Child(split.Outs[1], 0), 0));
-    // A definition that reads no recursion is not a group at all.
+    // A non-recursive definition is not a group at all.
     CHECK(Compiled("a letrec { 'a = 2; }").Count(SigKind::Rec) == 0);
     // Two equal filters are one group.
     Compiled twin("_ <: (+ ~ *(0.5)), (+ ~ *(0.5))");

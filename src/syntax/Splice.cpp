@@ -19,8 +19,8 @@ struct CtxCollector : Sink {
     void Print(std::string_view) override {}
     void Enter(ValueId v, const Ctx &ctx) override {
         auto last = RefId(Out.size());
-        // A hole is printed as its text, without the refs inside it.
-        if (Terms.KindOf(v) == Kind::Hole)
+        // An unreadable item is printed as its text, without the refs inside it.
+        if (Terms.KindOf(v) == Kind::Hole && Terms.Get(v).Form == uint8_t(HoleForm::Unreadable))
             while (!Refs.Children(last).empty()) last = Refs.Children(last).back();
         Out.resize(last + 1, ctx);
     }

@@ -155,7 +155,7 @@ TEST_CASE("labels are evaluated, not copied") {
     CHECK(Shape("par(i, 1, button(\"b%{i}\"))") == "Button(b0)");
     CHECK(Shape("par(i, 4, button(\"b%2i\"))").find("b 3") != std::string::npos);
     CHECK(Shape("button(\"100%\")") == "Button(100%)");
-    // A `%` that no name follows stays, a brace that nothing closes ends the label, and an empty brace reads a name that nothing defines.
+    // A `%` without a name stays, an unclosed brace ends the label, and an empty brace reads an undefined name.
     CHECK(Shape("par(i, 1, button(\"%3 b%i\"))") == "Button(%3 b0)");
     CHECK(Shape("par(i, 1, button(\"b%2{i c\"))") == "Button(b%2)");
     CHECK(Shape("button(\"b%{}\")") == "ERROR eval/unbound-name");

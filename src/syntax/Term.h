@@ -117,6 +117,9 @@ constexpr uint64_t KindMask(std::initializer_list<Kind> ks) {
 }
 
 enum class MergeSpelling : uint8_t { Colon, Plus }; // `:>` / `+>`
+// A Hole is a malformed item, or a missing operand, which is empty.
+// An unreadable item holds its text and its parsed expressions. An incomplete item, which is only missing a token or an operand, holds the item's tree.
+enum class HoleForm : uint8_t { Unreadable, Incomplete, Missing };
 enum class PowSpelling : uint8_t { Caret, Fun }; // `^` / `pow`
 enum class IterKind : uint8_t { Seq, Par, Sum, Prod };
 enum class WidgetKind : uint8_t { VSlider, HSlider, NEntry };

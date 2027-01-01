@@ -100,7 +100,7 @@ struct Evaluator : Evaluation {
     std::vector<std::vector<std::pair<std::string, std::string>>> MetaGroups;
     uint32_t Depth = 0;
     ValueId SubjectNow = NoTerm; // the term being evaluated, which errors are about
-    uint64_t KeyNow = 0; // of the evaluation whose scope inside is not known yet, or 0 inside a pattern
+    uint64_t KeyNow = 0; // of the evaluation whose inner scope is still unknown, or 0 inside a pattern
 
     // A component is the process of its file. The root definition is process unless Evaluate was given another name.
     StrId ProcessName = 0, RootName = 0, LetrecBody = 0;

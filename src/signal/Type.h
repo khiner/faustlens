@@ -38,7 +38,7 @@ struct AffineBounds {
 
 // The types of the nodes that passes have asked about, by node id.
 // A node never changes and its types depend only on the nodes it reaches, so each is inferred once.
-// A query infers the nodes reachable from roots that no earlier query reached, and returns every type known so far.
+// A query infers the nodes reachable from unvisited roots, and returns every type known so far.
 // The result is valid until the next query of the same kind. Types of other nodes are unspecified.
 struct Types {
     explicit Types(const Signals &s) : S(s) {}

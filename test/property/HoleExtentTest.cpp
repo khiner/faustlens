@@ -11,51 +11,33 @@ using namespace faustlens::test;
 
 namespace {
 
-std::pair<uint32_t, uint32_t> EnclosingStatement(const TokenVector &tokens, uint32_t offset) {
-    uint32_t begin = 0, end = 0;
-    int depth = 0;
-    for (const Token &t : tokens) {
-        if (t.Kind == Tok::LPar || t.Kind == Tok::LBraq || t.Kind == Tok::LCroc) ++depth;
-        else if (t.Kind == Tok::RPar || t.Kind == Tok::RBraq || t.Kind == Tok::RCroc) --depth;
-        else if (t.Kind == Tok::EndDef && depth <= 0) {
-            if (t.End <= offset) begin = t.End;
-            else {
-                end = t.End;
-                break;
-            }
-        }
-        if (t.Kind == Tok::Eof) end = t.End;
-    }
-    if (end == 0) end = tokens.empty() ? 0 : tokens.back().End;
-    return {begin, end};
-}
-
-void CheckHoles(const std::string &name, const std::string &src) {
+// Check that every ref lies in its parent, after the sibling before it, and that only the Hole of an unreadable item holds text: its own.
+void CheckRefs(const std::string &name, const std::string &src) {
     Terms terms;
     const ParseResult r = Parse(terms, src);
-    const TokenVector tokens = Lex(src).Tokens;
-    for (const TermRef &ref : r.Refs.Refs) {
-        if (terms.KindOf(ref.ValueId) != Kind::Hole) continue;
-        const auto [begin, end] = EnclosingStatement(tokens, ref.SpanBegin);
-        CHECK_MESSAGE(ref.SpanBegin >= begin, name);
-        CHECK_MESSAGE(ref.SpanEnd <= end, name);
+    bool holes = false;
+    for (RefId i = 0; i < r.Refs.Refs.size(); ++i) {
+        const TermRef &p = r.Refs.Refs[i];
+        uint32_t at = p.OuterBegin;
+        for (const RefId c : r.Refs.Children(i)) {
+            const TermRef &kid = r.Refs.Refs[c];
+            if (kid.OuterBegin < at || kid.OuterEnd < kid.OuterBegin || kid.OuterEnd > p.OuterEnd)
+                FAIL_CHECK(name, ": ref ", c, " is outside ref ", i, " or before its sibling");
+            at = kid.OuterEnd;
+        }
+        if (terms.KindOf(p.ValueId) != Kind::Hole) continue;
+        holes = true;
+        const auto form = HoleForm(terms.Get(p.ValueId).Form);
+        const bool unread = form == HoleForm::Unreadable;
+        if (terms.Lexeme(p.ValueId) != (unread ? std::string_view(src).substr(p.SpanBegin, p.SpanEnd - p.SpanBegin) : std::string_view()))
+            FAIL_CHECK(name, ": the hole at ", p.SpanBegin, " does not hold its text, or holds text that its item gives");
+        if (!unread && r.Refs.Children(i).size() != size_t(form == HoleForm::Incomplete))
+            FAIL_CHECK(name, ": the hole at ", p.SpanBegin, " is incomplete and does not hold one item, or is a missing operand and holds something");
     }
+    if (holes && r.Diags.empty()) FAIL_CHECK(name, ": a hole without a diagnostic");
 }
 
 } // namespace
-
-TEST_CASE("holes carry the children the failing frame had built") {
-    Terms terms;
-    const ParseResult r = Parse(terms, "process = a : b : ;");
-    REQUIRE(!r.Diags.empty());
-    bool found = false;
-    for (const TermRef &ref : r.Refs.Refs) {
-        if (terms.KindOf(ref.ValueId) != Kind::Hole) continue;
-        found = true;
-        CHECK(terms.Children(ref.ValueId).size() >= 2);
-    }
-    CHECK(found);
-}
 
 TEST_CASE("the same bytes recovered in different frames intern apart") {
     // Recovery-hole children can differ for the same source lexeme.
@@ -67,34 +49,31 @@ TEST_CASE("the same bytes recovered in different frames intern apart") {
     CHECK(top.Root != nested.Root);
 }
 
-TEST_CASE("a hole stays inside its statement") {
-    for (const std::string &src : {
-             std::string("process = a : b : ;\nother = 1;"),
-             std::string("bad = ?;\ngood = 1;"),
-             std::string("process = x with { bad = ?; good = 1; };"),
-             std::string("process = case { (0) => ?; (1) => 2; };"),
-             std::string("process = a letrec { 'x = ?; };"),
-             std::string("process = f(?, 2);"),
-             std::string("process = ("),
-             std::string("process ="),
-         }) {
-        CAPTURE(src);
-        CheckHoles(src, src);
-    }
-}
+TEST_CASE("refs nest in text that is cut short") {
+    for (const std::string src : {
+             "process = a : b : ;\nother = 1;",
+             "bad = ?;\ngood = 1;",
+             "process = x with { bad = ?; good = 1; };",
+             "process = case { (0) => ?; (1) => 2; };",
+             "process = a letrec { 'x = ?; };",
+             "process = f(?, 2);",
+             "process = (",
+             "process =",
+             "x = : b;",
+             "process = a.;",
+         })
+        CheckRefs(src, src);
 
-TEST_CASE("hole extent over the truncation corpus") {
-    size_t checked = 0;
+    // Each file cut at a half, a third and a quarter, and every twentieth small file cut after each of its tokens.
+    size_t cuts = 0, files = 0;
     for (const CorpusFile &f : TestsCorpus()) {
         if (f.Text.size() < 32) continue;
-        for (const size_t denom : {2u, 3u, 4u}) {
-            const std::string truncated = f.Text.substr(0, f.Text.size() / denom);
-            CheckHoles(f.Relative, truncated);
-            ++checked;
-        }
+        for (const size_t denom : {2u, 3u, 4u}) CheckRefs(f.Relative, f.Text.substr(0, f.Text.size() / denom)), ++cuts;
+        if (f.Text.size() > 2000 || files++ % 20 != 0) continue;
+        for (const Token &t : Lex(f.Text).Tokens) CheckRefs(f.Relative, f.Text.substr(0, t.End)), ++cuts;
     }
-    MESSAGE("hole extent over ", checked, " truncations");
-    CHECK(checked > 100);
+    MESSAGE("refs checked in ", cuts, " cut files");
+    CHECK(cuts > 2000);
 }
 
 TEST_CASE("a recovery never runs past its enclosing frame's stop token") {

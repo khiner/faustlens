@@ -261,7 +261,7 @@ StrId Evaluator::EvalLabel(StrId raw, ScopeId scope) {
     size_t at = 0;
     for (auto read = NextRead(src); read; read = NextRead(src, at)) {
         dst.append(src, at, read->Begin - at);
-        // A brace that nothing closes ends the label.
+        // An unclosed brace ends the label.
         if (read->Open) return Circuits.Strings.Intern(dst.append("%").append(read->Width));
         const int32_t n = ToInt(EvalNumber(Terms.MakeLeaf(Kind::Ident, Terms.InternStr(read->Name)), scope).value_or(0));
         // Cap printf-style field widths to bound label length.

@@ -128,7 +128,7 @@ std::vector<uint32_t> EditContext::Added(const Edit &e) const {
     const auto above = Refs.PathTo(e.Target);
     for (size_t i = 1; i < above.size(); ++i)
         path.push_back(uint32_t(std::ranges::find(Refs.Children(above[i - 1]), above[i]) - Refs.Children(above[i - 1]).begin()));
-    // Go down the value to the first part that no link is at or under.
+    // Go down the value to the first part without a link at or under it.
     const size_t root = path.size();
     const auto descend = [&](ValueId v, const auto &self) -> bool {
         const std::span here(path.begin() + long(root), path.end());

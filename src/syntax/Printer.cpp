@@ -289,7 +289,11 @@ struct Printer {
                 P(")");
                 return;
 
-            case Kind::Hole: Lexeme(v); return;
+            // An incomplete item prints whole, and so with the token that was missing.
+            case Kind::Hole:
+                if (n.Form == uint8_t(HoleForm::Incomplete)) Render(kids[0], ctx);
+                else Lexeme(v);
+                return;
 
             case Kind::Int:
             case Kind::Real:

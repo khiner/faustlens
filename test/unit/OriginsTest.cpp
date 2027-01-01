@@ -34,6 +34,6 @@ TEST_CASE("every control names the expressions that declare it") {
     CHECK(Declared("b = button(\"b\");\nprocess = hgroup(\"x\", b) + hgroup(\"y\", b);") == Lines{"b/x button(\"b\")", "b/y button(\"b\")"});
     // Equal expressions are one, whether or not the program reaches them.
     CHECK(Declared("unused = button(\"b\");\nprocess = _ * button(\"b\");") == Lines{"b button(\"b\")", "b button(\"b\")"});
-    // What simplification removes is no control.
+    // A control removed by simplification is not listed.
     CHECK(Declared("process = _ * button(\"b\") + 0 * button(\"gone\");") == Lines{"b button(\"b\")"});
 }

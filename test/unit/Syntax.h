@@ -88,9 +88,9 @@ struct File {
     std::optional<SpliceContext> Ctx;
     std::optional<EditContext> Ed;
 
-    explicit File(std::string text) : Src(std::move(text)) {
+    explicit File(std::string text, bool parses = true) : Src(std::move(text)) {
         R = Parse(Terms, Src);
-        REQUIRE(R.Diags.empty());
+        REQUIRE(R.Diags.empty() == parses);
         Ctx.emplace(Terms, Src, R.Refs, R.Tokens);
         Ed.emplace(Terms, R.Refs);
     }

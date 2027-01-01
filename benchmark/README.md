@@ -103,7 +103,7 @@ python3 benchmark/differentiate.py --corpus --output build/differentiation-corpu
 
 The first command compares each program with and without derivatives.
 The second also runs the 101 impulse test programs.
-The report lists the controls that FaustLens cannot differentiate, and why.
+The report lists the non-differentiable controls, and why.
 
 ## Method
 

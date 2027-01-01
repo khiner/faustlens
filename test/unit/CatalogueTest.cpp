@@ -264,7 +264,7 @@ TEST_CASE("an extraction is declined for a word that is not a new identifier, an
     CHECK(Declined("f = \\(c).(c + d);\nprocess = f[k = 5;];", "c + d", "e") == "");
     CHECK(Declined("f = \\(b).(\\(c).(c + k));\nprocess = f(1)[k = 5;];", "c + k", "e") == "this uses what a `letrec` or a `[...]` defines");
     CHECK(Declined("f = \\(c).(c + d);\ng = f : a;\nprocess = f[k = 5;], g;", "f : a", "e") == "");
-    // A definition is not written beside one that does not parse.
+    // A definition is not written beside a malformed one.
     Terms terms;
     const ParseResult open = Parse(terms, "process = a : b with { b = 2; c = };");
     const auto head = std::ranges::find_if(open.Refs.Refs, [&](const TermRef &r) { return terms.KindOf(r.ValueId) == Kind::Seq; });
@@ -295,6 +295,16 @@ TEST_CASE("typed text replaces a stage as it is written, and the text of the sta
     CHECK(f.After(f.Ed->Retext(f.RefFor("foo"), "a // one\n  : b")) == "process = hslider(\"gain\", 0, /* lo */ 0, 1, 0.1) : a // one\n  : b;");
 }
 
+TEST_CASE("typed text gets the parentheses that its place needs in an incomplete item too") {
+    const auto retyped = [](const char *src, std::string_view stage, std::string_view text) {
+        File f(src, /*parses=*/false);
+        return f.After(f.Ed->Retext(f.RefFor(stage), text));
+    };
+    CHECK(retyped("g = 1;\nprocess = a * b", "b", "c + d") == "g = 1;\nprocess = a * (c + d)");
+    CHECK(retyped("process = f(a, b", "b", "c, d") == "process = f(a, (c, d)");
+    CHECK(retyped("process = a with { x = b * k\n};", "k", "d : e") == "process = a with { x = b * (d : e)\n};");
+}
+
 TEST_CASE("typed text gets parentheses only where its place needs them, and is kept apart from the tokens beside it") {
     File f("process = a, (x : y), f(b) :k;");
     CHECK(f.After(f.Ed->Retext(f.RefFor("a"), "p : q")) == "process = (p : q), (x : y), f(b) :k;");
@@ -303,7 +313,7 @@ TEST_CASE("typed text gets parentheses only where its place needs them, and is k
     CHECK(f.After(f.Ed->Retext(f.RefFor("x : y"), "z")) == "process = a, z, f(b) :k;");
     CHECK(f.After(f.Ed->Retext(f.RefFor("x : y"), "x : z")) == "process = a, (x : z), f(b) :k;");
     {
-        // Parentheses that stay keep what they have beside the expression. Those that are not needed go with it.
+        // Parentheses that stay keep what they have beside the expression. Unneeded ones go with it.
         File lines("process = a, ( // two\n    x : y\n);");
         CHECK(lines.After(lines.Ed->Retext(lines.RefFor("x : y"), "x\n    : z")) == "process = a, ( // two\n    x\n    : z\n);");
         CHECK(lines.After(lines.Ed->Retext(lines.RefFor("x : y"), "z")) == "process = a, z;");
@@ -338,7 +348,7 @@ TEST_CASE("rewire the last pair out, and the route loses its entries") {
     CHECK(f.After(f.Ed->Disconnect(route, 1, 1)) == "process = route(2, 2);");
 }
 
-TEST_CASE("rewire a route that has no entries yet") {
+TEST_CASE("rewire an empty route") {
     File f("process = route(2, 2);");
     CHECK(f.After(f.Ed->Connect(f.RefFor("route(2, 2)"), 1, 1)) == "process = route(2, 2, 1, 1);");
 }

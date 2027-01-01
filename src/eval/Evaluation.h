@@ -25,12 +25,12 @@ struct Evaluation {
     ScopeId Root = NoScope; // the scope of the body of the root definition
 
     // What each expression evaluated to in each scope that reached it.
-    // NoCircuit for an error, or for a function that nothing gave its arguments.
+    // NoCircuit for an error, or for an unapplied function.
     FlatMap<uint64_t, CircuitId> Results;
     // The scope of what is inside an expression: the definition it names, its body, or its first iteration.
     FlatMap<uint64_t, ScopeId> Inside;
     // The scope of the function body that a call reached through a definition that only names the function.
-    // `osc = oscsin` makes `osc(440)` open on `oscsin`, which has no arguments of its own.
+    // `osc = oscsin` makes `osc(440)` open on `oscsin`, which is written without arguments.
     FlatMap<uint64_t, ScopeId> Reached;
     static constexpr uint64_t Key(ValueId expression, ScopeId scope) { return (uint64_t(expression) << 32) | scope; }
 

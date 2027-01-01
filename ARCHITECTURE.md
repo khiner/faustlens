@@ -90,7 +90,10 @@ Edits have these guarantees:
 
 This makes parsing and splicing a *lens*: a pair of functions that keep the source and the edited view consistent.
 
-The parser accepts incomplete source. It turns text it cannot parse into a hole, which prints back unchanged.
+The parser accepts incomplete source. It turns an unreadable item into a hole, which prints back unchanged.
+An incomplete item, which is only missing a `;`, a closing bracket or an operand, keeps its syntax tree: the parser reports what is missing and continues, and puts an empty hole in place of a missing operand.
+Both kinds of item end before the next definition, import or declaration. An unclosed list of definitions holds the definitions after it.
+The queries below read the definitions and imports of an incomplete item. `import` puts the definitions of a file into the scope of the import statement, so an imported file can use what the importing file defines. A query that is given the main file of the program looks up an identifier of an imported file in that file first, and then around each statement that imports it.
 
 | Function | Use |
 |---|---|
@@ -98,7 +101,8 @@ The parser accepts incomplete source. It turns text it cannot parse into a hole,
 | `Expand` | Replace an expression with source for the circuit it evaluates to |
 | `DefinitionOf`, `Inside` | Find the source of a definition, without evaluating |
 | `NamesAt`, `MembersAt` | List the names that an expression at some place can use, and what the libraries in scope define |
-| `UndefinedIn` | Find the names in typed text that nothing defines at its place |
+| `UndefinedIn` | Find undefined identifiers in a file, or in text typed in place of an expression |
+| `AtCursor` | Find the expression that a cursor is in |
 | `ControlOrigins` | Find the expressions that declare each control |
 
 ## Running

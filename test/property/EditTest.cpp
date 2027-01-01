@@ -63,7 +63,7 @@ struct Check {
             const std::string_view retained(text.data() + now.OuterBegin, now.OuterEnd - now.OuterBegin);
             if (retained.find(bytes) == std::string_view::npos) return Fail(what, at, "linked bytes missing at their destination occurrence");
         }
-        // The part that no source gives is at its path.
+        // The added part is at its path.
         if (added_value != NoTerm) {
             RefId dest = r.Refs.Root();
             for (const uint32_t index : L.Ed->Added(e)) {

@@ -60,7 +60,7 @@ struct EditContext {
     // A lambda parameter or an iteration index that the selection uses, and that is bound nearer than that `with`, is a parameter of the new definition.
     Edit Extract(RefId sel, std::string_view identifier);
 
-    // Return the child indices from the root of the refs to the part of an edit's value that no source gives, such as the stage that Compose adds.
+    // Return the child indices from the root of the refs to the added part of an edit's value, such as the stage that Compose adds.
     // They lead to that part in a parse of the edited text. Empty when a source gives every part.
     std::vector<uint32_t> Added(const Edit &) const;
 

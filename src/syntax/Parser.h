@@ -14,6 +14,7 @@ struct ParseResult {
     RefTree Refs;
     TokenVector Tokens; // tiles the file
     std::vector<Diagnostic> Diags;
+    bool HasUnreadable = false; // the file has an unreadable item, so its definitions are unknown
 
     bool Ok() const { return Diags.empty(); }
 };

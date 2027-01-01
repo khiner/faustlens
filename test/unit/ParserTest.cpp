@@ -76,6 +76,129 @@ TEST_CASE("what the reference rejects") {
     CHECK_FALSE(Accepts("process = ffunction(float sinf|sin|sinl(float), <math.h>, \"\");"));
 }
 
+TEST_CASE("an item that is missing a closing bracket, `;` or `,` keeps its tree, inside a Hole") {
+    const auto shape = [](std::string_view src) {
+        Terms t;
+        const ParseResult r = Parse(t, src);
+        CHECK_FALSE(r.Diags.empty());
+        return Shape(t, r.Root);
+    };
+    CHECK(shape("process = f(a, b") == "Program[Hole[Definition(process)[Clause[Apply[Ident(f) Ident(a) Ident(b)]]]]]");
+    CHECK(shape("process = \\(x).(x : (g") == "Program[Hole[Definition(process)[Clause[Lambda[Str(x) Seq[Ident(x) Ident(g)]]]]]]");
+    CHECK(shape("process = par(i, 4 x);") == "Program[Hole[Definition(process)[Clause[Iterate[Int(4) Ident(x)]]]]]");
+    // The items after it are read as they are written, and so is the item around it.
+    CHECK(
+        shape("f(x) = x : g(3, c\ng = 1;") ==
+        "Program[Hole[Definition(f)[Clause[Ident(x) Seq[Ident(x) Apply[Ident(g) Int(3) Ident(c)]]]]] Definition(g)[Clause[Int(1)]]]"
+    );
+    CHECK(shape("process = a with { b = 1 };") == "Program[Definition(process)[Clause[With[Ident(a) Hole[Definition(b)[Clause[Int(1)]]]]]]]");
+    // Every clause of a definition is in the Hole.
+    CHECK(shape("f(0) = 1;\nf(n) = n") == "Program[Hole[Definition(f)[Clause[Int(0) Int(1)] Clause[Ident(n) Ident(n)]]]]");
+    // The Hole holds the item and not its text, which can be the rest of the file.
+    Terms t;
+    const ParseResult r = Parse(t, "process = a with { b = 1;\nc = 2;\n");
+    CHECK(Shape(t, r.Root) == "Program[Hole[Definition(process)[Clause[With[Ident(a) Definition(b)[Clause[Int(1)]] Definition(c)[Clause[Int(2)]]]]]]]");
+    CHECK(t.Lexeme(t.Child(r.Root, 0)).empty());
+    CHECK(PrintTerm(t, r.Root) == "process = a with {\n    b = 1;\n    c = 2;\n};");
+}
+
+TEST_CASE("a missing operand, member or first argument of a keyword is empty") {
+    Terms t;
+    const auto shape = [&](std::string_view src) { return Shape(t, Parse(t, src).Root); };
+    CHECK(shape("process = a : ;") == "Program[Hole[Definition(process)[Clause[Seq[Ident(a) Hole]]]]]");
+    CHECK(shape("process = f(a, ") == "Program[Hole[Definition(process)[Clause[Apply[Ident(f) Ident(a) Hole]]]]]");
+    CHECK(shape("process = lib.;") == "Program[Hole[Definition(process)[Clause[Access()[Ident(lib)]]]]]");
+    CHECK(shape("process = hslider(") == "Program[Hole[Definition(process)[Clause[NumericWidget[Hole Hole Hole Hole]]]]]");
+    // The empty operand is after the text before it, and what holds it begins there.
+    const ParseResult r = Parse(t, "x = : b;");
+    RefId empty = NoRef;
+    for (RefId i = 0; i < r.Refs.Refs.size(); ++i)
+        if (t.KindOf(r.Refs.Refs[i].ValueId) == Kind::Hole) empty = i;
+    CHECK(r.Refs.Refs[empty].SpanBegin == 3);
+    CHECK(r.Refs.Refs[empty].SpanEnd == 3);
+    CHECK(r.Refs.Refs[r.Refs.PathTo(empty).rbegin()[1]].SpanBegin == 3);
+}
+
+TEST_CASE("an unreadable item is a Hole over its text, with its parsed expressions") {
+    Terms t;
+    const std::string src = "lp(fc ?\n? bad;\ngood = 1;";
+    const ParseResult r = Parse(t, src);
+    CHECK(Shape(t, r.Root) == "Program[Hole[Ident(fc)] Definition(good)[Clause[Int(1)]]]");
+    CHECK(t.Lexeme(t.Child(r.Root, 0)) == "lp(fc ?\n? bad;");
+    // What follows the incomplete item is an item of its own.
+    CHECK(Shape(t, Parse(t, "bad = ?;\ngood = 1;").Root) == "Program[Hole[Definition(bad)[Clause[Hole]]] Hole Definition(good)[Clause[Int(1)]]]");
+}
+
+TEST_CASE("a malformed item ends before the next definition, which begins with a word followed by `=`, or by parameters and `=`") {
+    Terms t;
+    const auto shape = [&](std::string_view src) { return Shape(t, Parse(t, src).Root); };
+    const std::string next = " Definition(g)[Clause[Int(1)]]]", with_parameter = " Definition(g)[Clause[Ident(x) Int(1)]]]";
+    // An operand, a member or a first argument of a keyword is missing there.
+    CHECK(shape("f = a :\ng = 1;") == "Program[Hole[Definition(f)[Clause[Seq[Ident(a) Hole]]]]" + next);
+    CHECK(shape("f = a.\ng = 1;") == "Program[Hole[Definition(f)[Clause[Access()[Ident(a)]]]]" + next);
+    CHECK(shape("f = par(\ng = 1;") == "Program[Hole[Definition(f)[Clause[Iterate[Hole Hole]]]]" + next);
+    CHECK(shape("f = h(a,\ng = 1;") == "Program[Hole[Definition(f)[Clause[Apply[Ident(h) Ident(a) Hole]]]]" + next);
+    CHECK(shape("f = a :\ng(x) = 1;") == "Program[Hole[Definition(f)[Clause[Seq[Ident(a) Hole]]]]" + with_parameter);
+    CHECK(shape("f = (a : (b,\ng((x, y), z) = 1;").ends_with(" Definition(g)[Clause[Par[Ident(x) Ident(y)] Ident(z) Int(1)]]]"));
+    // An unreadable item ends there too, and so does a head with an unclosed parenthesis.
+    CHECK(shape("fo\ng = 1;") == "Program[Hole" + next);
+    CHECK(shape("f(x\ng = 1;") == "Program[Hole[Ident(x)]" + next);
+    CHECK(shape("f = a ? b\ng(x) = 1;") == "Program[Hole[Definition(f)[Clause[Ident(a)]]] Hole" + with_parameter);
+    CHECK(shape("t(x,\ng(x) = 1;") == "Program[Hole[Ident(x) Hole]" + with_parameter);
+    CHECK(
+        shape("t(x,\ng = 1;\nprocess = t(g);") ==
+        "Program[Hole[Ident(x) Hole] Definition(g)[Clause[Int(1)]] Definition(process)[Clause[Apply[Ident(t) Ident(g)]]]]"
+    );
+    // In a list of definitions the item is one of those: a definition in a list inside the item is not later than it.
+    CHECK(
+        shape("f = a with { b =\n c(x) = 2; };") ==
+        "Program[Definition(f)[Clause[With[Ident(a) Hole[Definition(b)[Clause[Hole]]] Definition(c)[Clause[Ident(x) Int(2)]]]]]]"
+    );
+    CHECK(
+        shape("f = a with { b = 1; } :\ng(x) = 1;") ==
+        "Program[Hole[Definition(f)[Clause[Seq[With[Ident(a) Definition(b)[Clause[Int(1)]]] Hole]]]]" + with_parameter
+    );
+    // A list that is left open holds the definitions that follow it.
+    CHECK(
+        shape("f = a with { b = 1;\ng = 1;") ==
+        "Program[Hole[Definition(f)[Clause[With[Ident(a) Definition(b)[Clause[Int(1)]] Definition(g)[Clause[Int(1)]]]]]]]"
+    );
+    // The clauses of the item itself are not later definitions. A clause of the same word that the item took as an operand is one.
+    CHECK(shape("f(0) = 1;\nf(n) = n :\ng = 1;") == "Program[Hole[Definition(f)[Clause[Int(0) Int(1)] Clause[Ident(n) Seq[Ident(n) Hole]]]]" + next);
+    CHECK(shape("f(0) = 1 :\nf(n) = n;") == "Program[Hole[Definition(f)[Clause[Int(0) Seq[Int(1) Hole]]]] Definition(f)[Clause[Ident(n) Ident(n)]]]");
+    // A brace that does not open a list of definitions holds none: a definition after it is a later one.
+    CHECK(shape("f = waveform {1,\ng = 1;") == "Program[Hole[Int(1)]" + next);
+    CHECK(shape("f = case { (x) => a :\ng = 1;") == "Program[Hole[Definition(f)[Clause[Case[Hole[Rule[Ident(x) Seq[Ident(a) Hole]]]]]]]" + next);
+    // An import or a declaration begins a later item too: an unreadable item ends before it.
+    CHECK(
+        shape("f = a ? b\nimport(\"b.lib\");\n? c\ndeclare name \"c\";") ==
+        "Program[Hole[Definition(f)[Clause[Ident(a)]]] Hole Import(\"b.lib\") Hole Declare[Str(\"c\")]]"
+    );
+    // The item is parsed again from its start: nothing of the first try is left.
+    CHECK(Parse(t, "f = a :\ng(x) = 1;").Diags.size() == 1);
+    // Nested malformed items each end before their own next definition.
+    CHECK(
+        shape("a = b with { c = d with { e = f :\n g(x) = 1; } :\n h(x) = 1; } :\ni(x) = 1;") ==
+        "Program[Hole[Definition(a)[Clause[Seq[With[Ident(b) Hole[Definition(c)[Clause[Seq[With[Ident(d) Hole[Definition(e)[Clause[Seq[Ident(f) Hole]]]] "
+        "Definition(g)[Clause[Ident(x) Int(1)]]] Hole]]]] Definition(h)[Clause[Ident(x) Int(1)]]] Hole]]]] Definition(i)[Clause[Ident(x) Int(1)]]]"
+    );
+}
+
+TEST_CASE("nested malformed items are each parsed again once") {
+    // Thirty lists of definitions, each in an item of the list around it, and each item ends before a later definition.
+    std::string src;
+    for (int i = 0; i < 30; ++i) src += std::format("a{} = b with {{ ", i);
+    src += "z = y :\n";
+    for (int i = 30; i-- > 0;) src += std::format("g{}(x) = 1; }} :\n", i);
+    src += "last(x) = 1;\n";
+    Terms t;
+    const ParseResult r = Parse(t, src);
+    CHECK(r.Diags.size() == 31);
+    REQUIRE(t.Children(r.Root).size() == 2);
+    CHECK(t.KindOf(t.Child(r.Root, 0)) == Kind::Hole);
+    CHECK(Shape(t, t.Child(r.Root, 1)) == "Definition(last)[Clause[Ident(x) Int(1)]]");
+}
+
 TEST_CASE("consecutive clauses of one name form one Definition") {
     Terms t;
     const ParseResult r = Parse(t, "f(0) = 1;\nf(1) = 2;\nprocess = f;");
